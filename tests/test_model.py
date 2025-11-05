@@ -1,0 +1,152 @@
+"""
+Test suite for Phase 3 model components.
+
+Validates that all architecture components can be instantiated
+and perform forward passes with correct shapes.
+
+Run with: pytest tests/test_model.py -v
+"""
+
+import torch
+import pytest
+from model import (
+    RMSNorm,
+    RotaryEmbedding,
+    SwiGLU,
+    MLPMixer,
+    NetworkBlock,
+    InputEmbedding,
+    OutputHead,
+    QHead
+)
+
+
+def test_rmsnorm():
+    """Test RMSNorm layer."""
+    dim = 512
+    batch_size = 8
+    seq_len = 81
+
+    layer = RMSNorm(dim)
+    x = torch.randn(batch_size, seq_len, dim)
+    out = layer(x)
+
+    assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
+
+
+def test_rotary_embedding():
+    """Test RotaryEmbedding layer."""
+    dim = 512
+    batch_size = 8
+    seq_len = 81
+
+    layer = RotaryEmbedding(dim)
+    x = torch.randn(batch_size, seq_len, dim)
+    out = layer(x)
+
+    assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
+
+
+def test_swiglu():
+    """Test SwiGLU activation."""
+    dim = 512
+    batch_size = 8
+    seq_len = 81
+
+    layer = SwiGLU(dim)
+    x = torch.randn(batch_size, seq_len, dim)
+    out = layer(x)
+
+    assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
+
+
+def test_mlpmixer():
+    """Test MLPMixer layer."""
+    seq_len = 81
+    hidden_dim = 512
+    batch_size = 8
+
+    layer = MLPMixer(seq_len, hidden_dim)
+    x = torch.randn(batch_size, seq_len, hidden_dim)
+    out = layer(x)
+
+    assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
+
+
+def test_network_block():
+    """Test NetworkBlock (2-layer network)."""
+    batch_size = 8
+
+    block = NetworkBlock()
+    # NetworkBlock has hardcoded seq_len=81, hidden_size=512
+    x = torch.randn(batch_size, 81, 512)
+    out = block(x)
+
+    assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
+    assert block.num_layers == 2, f"Expected 2 layers, got {block.num_layers}"
+
+
+def test_input_embedding():
+    """Test InputEmbedding."""
+    batch_size = 8
+
+    embedding = InputEmbedding()
+    # InputEmbedding expects token indices [batch, 81]
+    x = torch.randint(0, 10, (batch_size, 81))
+    out = embedding(x)
+
+    expected_shape = (batch_size, 81, 512)
+    assert out.shape == expected_shape, f"Expected shape {expected_shape}, got {out.shape}"
+
+
+def test_output_head():
+    """Test OutputHead."""
+    batch_size = 8
+
+    head = OutputHead()
+    # OutputHead expects [batch, seq_len, hidden_size]
+    x = torch.randn(batch_size, 81, 512)
+    out = head(x)
+
+    expected_shape = (batch_size, 81, 10)
+    assert out.shape == expected_shape, f"Expected shape {expected_shape}, got {out.shape}"
+
+
+def test_qhead():
+    """Test QHead (halting prediction)."""
+    batch_size = 8
+
+    head = QHead()
+    # QHead expects [batch, seq_len, hidden_size]
+    x = torch.randn(batch_size, 81, 512)
+    out = head(x)
+
+    expected_shape = (batch_size, 1)
+    assert out.shape == expected_shape, f"Expected shape {expected_shape}, got {out.shape}"
+
+
+def test_full_pipeline():
+    """Test a full forward pass through all components."""
+    batch_size = 8
+
+    # Create components
+    input_emb = InputEmbedding()
+    network = NetworkBlock()
+    output_head = OutputHead()
+    q_head = QHead()
+
+    # Create input (Sudoku grid with some cells filled)
+    x_input = torch.randint(0, 10, (batch_size, 81))
+
+    # Full forward pass
+    x = input_emb(x_input)
+    assert x.shape == (batch_size, 81, 512)
+
+    x = network(x)
+    assert x.shape == (batch_size, 81, 512)
+
+    y_hat = output_head(x)
+    assert y_hat.shape == (batch_size, 81, 10)
+
+    q_hat = q_head(x)
+    assert q_hat.shape == (batch_size, 1)
