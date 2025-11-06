@@ -29,7 +29,7 @@ class TestTRMInstantiation:
         assert model.n == 6, "Latent recursions should be 6"
         assert model.T == 3, "Deep recursion cycles should be 3"
         assert model.context_length == 81, "Context length should be 81"
-        assert model.vocab_size == 10, "Vocab size should be 10"
+        assert model.vocab_size == 11, "Vocab size should be 11"
 
     def test_components_exist(self):
         """Test that all required components exist."""
@@ -74,7 +74,7 @@ class TestTRMForward:
         # Check output shapes
         assert y.shape == (batch_size, seq_len, 512), f"y shape should be [8, 81, 512], got {y.shape}"
         assert z.shape == (batch_size, seq_len, 512), f"z shape should be [8, 81, 512], got {z.shape}"
-        assert y_hat.shape == (batch_size, seq_len, 10), f"y_hat shape should be [8, 81, 10], got {y_hat.shape}"
+        assert y_hat.shape == (batch_size, seq_len, 11), f"y_hat shape should be [8, 81, 11], got {y_hat.shape}"
         assert q_hat.shape == (batch_size, 1), f"q_hat shape should be [8, 1], got {q_hat.shape}"
 
     def test_forward_with_different_batch_sizes(self):
@@ -82,12 +82,12 @@ class TestTRMForward:
         model = TRM()
 
         for batch_size in [1, 4, 16]:
-            x_input = torch.randint(0, 10, (batch_size, 81))
+            x_input = torch.randint(0, 11, (batch_size, 81))
             (y, z), y_hat, q_hat = model(x_input)
 
             assert y.shape == (batch_size, 81, 512)
             assert z.shape == (batch_size, 81, 512)
-            assert y_hat.shape == (batch_size, 81, 10)
+            assert y_hat.shape == (batch_size, 81, 11)
             assert q_hat.shape == (batch_size, 1)
 
 
@@ -189,7 +189,7 @@ class TestDeepRecursion:
         # Check output shapes
         assert y_final.shape == (batch_size, 81, 512), f"y_final shape incorrect: {y_final.shape}"
         assert z_final.shape == (batch_size, 81, 512), f"z_final shape incorrect: {z_final.shape}"
-        assert y_hat.shape == (batch_size, 81, 10), f"y_hat shape incorrect: {y_hat.shape}"
+        assert y_hat.shape == (batch_size, 81, 11), f"y_hat shape incorrect: {y_hat.shape}"
         assert q_hat.shape == (batch_size, 1), f"q_hat shape incorrect: {q_hat.shape}"
 
     def test_deep_recursion_detaches_states(self):
@@ -305,7 +305,7 @@ class TestPhase4Integration:
 
         # Create sample input
         batch_size = 8
-        x_input = torch.randint(0, 10, (batch_size, 81))
+        x_input = torch.randint(0, 11, (batch_size, 81))
 
         # Forward pass
         (y, z), y_hat, q_hat = model(x_input)
@@ -313,7 +313,7 @@ class TestPhase4Integration:
         # Verify all outputs
         assert y.shape == (batch_size, 81, 512)
         assert z.shape == (batch_size, 81, 512)
-        assert y_hat.shape == (batch_size, 81, 10)
+        assert y_hat.shape == (batch_size, 81, 11)
         assert q_hat.shape == (batch_size, 1)
 
         # Verify gradient properties

@@ -71,7 +71,7 @@ def test_training_step_forward_pass():
     # Check outputs
     assert y.shape == (batch_size, seq_len, 512), f"y shape should be (2, 81, 512), got {y.shape}"
     assert z.shape == (batch_size, seq_len, 512), f"z shape should be (2, 81, 512), got {z.shape}"
-    assert y_hat.shape == (batch_size, seq_len, 10), f"y_hat shape should be (2, 81, 10), got {y_hat.shape}"
+    assert y_hat.shape == (batch_size, seq_len, 11), f"y_hat shape should be (2, 81, 10), got {y_hat.shape}"
     assert q_hat.shape == (batch_size, 1), f"q_hat shape should be (2, 1), got {q_hat.shape}"
 
     # Compute loss

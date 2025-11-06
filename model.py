@@ -18,7 +18,7 @@ This module implements the fundamental building blocks:
 All hyperparameters are hardcoded as specified in the paper (Page 11):
 - hidden_size = 512
 - context_length = 81 (9x9 Sudoku grid)
-- vocab_size = 10 (tokens 0-9)
+- vocab_size = 11 (tokens 0-10: PAD + 0-9)
 - num_layers = 2
 """
 
@@ -290,17 +290,18 @@ class InputEmbedding(nn.Module):
     As specified in Page 11: "Additional embedding of shape [0, 1, D] added to input"
 
     All hyperparameters hardcoded:
-    - vocab_size = 10 (tokens 0-9)
     - hidden_size = 512
     - context_length = 81
     """
 
-    def __init__(self):
-        """Initialize input embedding with hardcoded hyperparameters."""
+    def __init__(self, vocab_size):
+        """Initialize input embedding with hardcoded hyperparameters.
+        :param vocab_size:
+        """
         super().__init__()
 
         # Hardcoded hyperparameters from Page 11
-        self.vocab_size = 10  # Tokens 0-9 for Sudoku
+        self.vocab_size = vocab_size
         self.hidden_size = 512
         self.context_length = 81  # 9x9 grid
 
@@ -316,7 +317,7 @@ class InputEmbedding(nn.Module):
         Embed input tokens and add position embeddings.
 
         Args:
-            x: Input tokens of shape [batch, seq_len] with values in [0, 9]
+            x: Input tokens of shape [batch, seq_len] with values in [0, 10]
 
         Returns:
             Embedded tensor of shape [batch, seq_len, hidden_size]
@@ -336,16 +337,17 @@ class OutputHead(nn.Module):
 
     Hardcoded parameters:
     - hidden_size = 512
-    - vocab_size = 10
     """
 
-    def __init__(self):
-        """Initialize output head with hardcoded hyperparameters."""
+    def __init__(self, vocab_size):
+        """Initialize output head with hardcoded hyperparameters.
+        :param vocab_size:
+        """
         super().__init__()
 
         # Hardcoded hyperparameters
         self.hidden_size = 512
-        self.vocab_size = 10
+        self.vocab_size = vocab_size
 
         # No bias as specified in paper Section 2.1
         self.proj = nn.Linear(self.hidden_size, self.vocab_size, bias=False)
@@ -425,24 +427,28 @@ class TRM(nn.Module):
     - n_recursions = 6
     - T_cycles = 3
     - context_length = 81
-    - vocab_size = 10
+    - vocab_size = 11
     """
 
-    def __init__(self):
+    def __init__(
+            self,
+            vocab_size=11,  # tokens 0-10 (PAD + 0-9)
+            context_length=81  # 9x9 Sudoku grid
+    ):
         """Initialize TRM model with hardcoded hyperparameters."""
         super().__init__()
+        self.context_length = context_length
+        self.vocab_size = vocab_size
 
         # Hardcoded hyperparameters from Table 1, Page 11
         self.hidden_size = 512
         self.n = 6  # latent recursions per cycle
         self.T = 3  # deep recursion cycles
-        self.context_length = 81  # 9x9 Sudoku grid
-        self.vocab_size = 10  # tokens 0-9
 
         # Initialize embeddings, network, heads
-        self.input_embedding = InputEmbedding()
+        self.input_embedding = InputEmbedding(self.vocab_size)
         self.network = NetworkBlock()
-        self.output_head = OutputHead()
+        self.output_head = OutputHead(self.vocab_size)
         self.q_head = QHead()
 
         # Projection layers for concatenated inputs
@@ -533,18 +539,29 @@ class TRM(nn.Module):
 
         return (y_detached, z_detached), y_hat, q_hat
 
-    def forward(self, x_input: torch.Tensor) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x_input: torch.Tensor,
+        y: torch.Tensor | None = None,
+        z: torch.Tensor | None = None,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
         """
         Main forward pass for one supervision step.
 
         Following Algorithm 3:
         1. Embed input tokens
-        2. Initialize states from learnable parameters
+        2. Initialize or reuse states
         3. Perform deep recursion
         4. Return states and predictions
 
+        Supports two modes:
+        - **Inference mode** (y=None, z=None): Initializes fresh states from learnable parameters
+        - **Training mode** (y, z provided): Reuses states from previous supervision step
+
         Args:
             x_input: Input token indices [batch, seq_len] with values in [0, 9]
+            y: Optional pre-initialized state [batch, 81, 512]. If None, uses learnable y_init
+            z: Optional pre-initialized state [batch, 81, 512]. If None, uses learnable z_init
 
         Returns:
             Tuple of:
@@ -557,9 +574,11 @@ class TRM(nn.Module):
         # Embed input tokens
         x = self.input_embedding(x_input)  # [batch, 81, 512]
 
-        # Initialize states from learnable parameters (broadcast to batch)
-        y = self.y_init.expand(batch_size, -1, -1)  # [batch, 81, 512]
-        z = self.z_init.expand(batch_size, -1, -1)  # [batch, 81, 512]
+        # Initialize states from learnable parameters or reuse provided states
+        if y is None:
+            y = self.y_init.expand(batch_size, -1, -1)  # [batch, 81, 512]
+        if z is None:
+            z = self.z_init.expand(batch_size, -1, -1)  # [batch, 81, 512]
 
         # Perform deep recursion
         (y, z), y_hat, q_hat = self.deep_recursion(x, y, z)

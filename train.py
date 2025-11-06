@@ -164,7 +164,7 @@ def train():
     beta1 = 0.9
     beta2 = 0.95
     warmup_iterations = 2000
-    max_epochs = 60000
+    max_epochs = 1#60000
     max_supervision_steps = 16
     batch_size = 768
 
@@ -233,25 +233,21 @@ def train():
         epoch_loss = 0.0
         num_batches = 0
 
-        for __, batch, __ in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{max_epochs}", leave=False):
+        for __, batch, __ in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{max_epochs}"):
             # Extract input and target from batch
             # batch is a dict with 'inputs' and 'labels' keys from PuzzleDataset
             x_input = batch['inputs'].to(device)  # [B, 81]
             y_true = batch['labels'].to(device)  # [B, 81]
 
-            # Initialize y and z from model parameters (broadcast to batch size)
-            batch_size_actual = x_input.size(0)
-            y = model.y_init.expand(batch_size_actual, -1, -1)  # [B, 81, 512]
-            z = model.z_init.expand(batch_size_actual, -1, -1)  # [B, 81, 512]
-
             # Deep supervision loop (Algorithm 3)
+            # On first step, forward() initializes y, z from learnable parameters
+            # On subsequent steps, forward() reuses states from previous iteration
             batch_loss = 0.0
-            for step in range(max_supervision_steps):
-                # Embed input
-                x = model.input_embedding(x_input)  # [B, 81, 512]
+            y, z = None, None  # Start with fresh initialization
 
-                # Deep recursion
-                (y, z), y_hat, q_hat = model.deep_recursion(x, y, z)
+            for step in range(max_supervision_steps):
+                # Forward pass: embed input, update states, get predictions
+                (y, z), y_hat, q_hat = model(x_input, y, z)
 
                 # Compute loss
                 loss = compute_loss(y_hat, y_true, q_hat)

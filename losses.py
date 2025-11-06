@@ -30,7 +30,7 @@ def prediction_loss(y_hat, y_true):
         - Computes cross-entropy loss across all positions
     """
     B, L, V = y_hat.shape
-    return F.cross_entropy(y_hat.view(B * L, V), y_true.view(B * L))
+    return F.cross_entropy(y_hat.view(B * L, V), y_true.view(B * L).long())
 
 
 def halting_loss(q_hat, y_hat, y_true):

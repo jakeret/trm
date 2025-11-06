@@ -90,7 +90,7 @@ def test_input_embedding():
     """Test InputEmbedding."""
     batch_size = 8
 
-    embedding = InputEmbedding()
+    embedding = InputEmbedding(vocab_size=11)
     # InputEmbedding expects token indices [batch, 81]
     x = torch.randint(0, 10, (batch_size, 81))
     out = embedding(x)
@@ -103,12 +103,12 @@ def test_output_head():
     """Test OutputHead."""
     batch_size = 8
 
-    head = OutputHead()
+    head = OutputHead(vocab_size=11)
     # OutputHead expects [batch, seq_len, hidden_size]
     x = torch.randn(batch_size, 81, 512)
     out = head(x)
 
-    expected_shape = (batch_size, 81, 10)
+    expected_shape = (batch_size, 81, 11)
     assert out.shape == expected_shape, f"Expected shape {expected_shape}, got {out.shape}"
 
 
@@ -130,9 +130,9 @@ def test_full_pipeline():
     batch_size = 8
 
     # Create components
-    input_emb = InputEmbedding()
+    input_emb = InputEmbedding(vocab_size=11)
     network = NetworkBlock()
-    output_head = OutputHead()
+    output_head = OutputHead(vocab_size=11)
     q_head = QHead()
 
     # Create input (Sudoku grid with some cells filled)
@@ -146,7 +146,7 @@ def test_full_pipeline():
     assert x.shape == (batch_size, 81, 512)
 
     y_hat = output_head(x)
-    assert y_hat.shape == (batch_size, 81, 10)
+    assert y_hat.shape == (batch_size, 81, 11)
 
     q_hat = q_head(x)
     assert q_hat.shape == (batch_size, 1)
