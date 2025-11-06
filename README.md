@@ -92,10 +92,22 @@ Training will save checkpoints to `checkpoints/` directory.
 
 Run the evaluation script:
 ```bash
-uv run python eval.py
+uv run python eval.py \
+  --checkpoint checkpoints/checkpoint_ema_epoch_100.pt \
+  --data-dir data/sudoku-extreme-1k-aug-1000
 ```
 
-Evaluation uses the EMA weights and runs full 16 supervision steps (no early stopping) to compute test accuracy.
+**Options**:
+- `--checkpoint`: Path to checkpoint file (use EMA checkpoint for best results)
+- `--data-dir`: Path to dataset directory
+- `--batch-size`: Batch size for evaluation (default: 768)
+- `--device`: Device to use (default: cuda if available, else cpu)
+- `--seed`: Random seed for reproducibility (default: 42)
+
+The evaluation script reports:
+- **Per-puzzle accuracy**: Percentage of puzzles solved correctly (all 81 cells)
+- **Per-cell accuracy**: Percentage of individual cells predicted correctly
+- Target accuracy from paper: **87.4%**
 
 ## Project Structure
 

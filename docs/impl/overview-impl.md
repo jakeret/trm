@@ -170,11 +170,41 @@
 
 ---
 
-### Phase 7: Evaluation ⏳ PENDING
-**Goal**: Implement test-time evaluation
+### Phase 7: Evaluation ✅ COMPLETED
+**Completed**: 2025-11-06
 
-**Planned Deliverables**:
-- `eval.py` with evaluation function
+**Summary**: Implemented complete evaluation pipeline that loads trained model checkpoints and computes accuracy metrics on the Sudoku-Extreme test set. Provides command-line interface for flexible evaluation with comprehensive error handling and metrics reporting.
+
+**Key Deliverables**:
+- `eval.py` - Standalone evaluation script (271 lines)
+  - Command-line interface with argparse
+  - Checkpoint loading (supports both regular and EMA formats)
+  - Batched inference with progress bar
+  - Comprehensive metrics reporting
+- `tests/test_eval.py` - Complete test suite (396 lines, 11 tests, all pass ✅)
+  - Checkpoint loading and format compatibility
+  - Accuracy computation (perfect, zero, partial cases)
+  - IGNORE_LABEL_ID handling
+  - Integration with real model
+
+**Key Features**:
+- **Two accuracy metrics**: Per-puzzle (all 81 cells correct) and per-cell
+- **Target comparison**: Reports gap to paper's 87.4% target accuracy
+- **EMA checkpoint support**: Best performance with EMA weights
+- **Reproducible**: Random seed control for deterministic results
+- **Device flexibility**: CPU or GPU evaluation
+- **Batched processing**: Efficient evaluation with configurable batch size
+
+**Usage**:
+```bash
+uv run python eval.py \
+  --checkpoint checkpoints/checkpoint_ema_epoch_100.pt \
+  --data-dir data/sudoku-extreme-1k-aug-1000
+```
+
+**Test Results**: 11/11 tests passed (100%)
+
+**Details**: See [phase-7-evaluation-summary.md](./phase-7-evaluation-summary.md)
 
 ---
 
@@ -196,8 +226,9 @@ trm/
 ├── IMPLEMENTATION_PLAN.md # Reference document
 ├── 2510.04871v1.pdf      # Paper
 ├── tests/                # Test suite
-│   ├── test_phase3.py    # [Phase 3] ✅ Component validation tests
-│   ├── test_phase4.py    # [Phase 4] ✅ TRM model validation tests
+│   ├── test_eval.py      # [Phase 7] ✅ Evaluation tests
+│   ├── test_model.py     # [Phase 3] ✅ Component validation tests
+│   ├── test_trm.py       # [Phase 4] ✅ TRM model validation tests
 │   ├── test_losses.py    # [Phase 5] ✅ Loss functions tests
 │   ├── test_train.py     # [Phase 6] ✅ EMA unit tests
 │   └── test_train_integration.py  # [Phase 6] ✅ Training integration tests
@@ -217,14 +248,21 @@ trm/
         ├── phase-3-summary.md                  # Phase 3 details
         ├── phase-4-summary.md                  # Phase 4 details
         ├── phase-5-summary.md                  # Phase 5 details
-        └── phase-6-training-loop-summary.md    # Phase 6 details
+        ├── phase-6-training-loop-summary.md    # Phase 6 details
+        └── phase-7-evaluation-summary.md       # Phase 7 details
 ```
 
-## Next Steps
+## Implementation Complete
 
-1. **User Action Required**: Confirm Phase 6 completion before proceeding
-2. **Next Phase**: Phase 7 - Evaluation
-3. **Requirements**: Implement eval.py with test-time evaluation using EMA weights, integrate into training loop
+All 7 phases have been successfully completed! The TRM implementation is now feature-complete according to the paper specifications.
+
+**Total Test Suite**: 55 tests across 6 test files, all passing ✅
+
+**Next Steps**:
+1. Run full training to completion (60,000 epochs)
+2. Evaluate trained model using `eval.py`
+3. Compare results to paper's 87.4% target accuracy
+4. (Optional) Experiment with hyperparameters or training strategies
 
 ## Implementation Principles
 
