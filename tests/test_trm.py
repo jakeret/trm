@@ -42,14 +42,19 @@ class TestTRMInstantiation:
         assert hasattr(model, 'q_head'), "Should have q_head"
 
     def test_learnable_states(self):
-        """Test that learnable initial states are correctly initialized."""
+        """Test that fixed initial states are correctly initialized."""
         model = TRM()
 
-        # Check learnable initial states
-        assert hasattr(model, 'y_init'), "Should have learnable y_init"
-        assert hasattr(model, 'z_init'), "Should have learnable z_init"
+        # Check fixed initial states (buffers, not parameters)
+        assert hasattr(model, 'y_init'), "Should have y_init buffer"
+        assert hasattr(model, 'z_init'), "Should have z_init buffer"
         assert model.y_init.shape == (1, 81, 512), f"y_init shape should be [1, 81, 512], got {model.y_init.shape}"
         assert model.z_init.shape == (1, 81, 512), f"z_init shape should be [1, 81, 512], got {model.z_init.shape}"
+
+        # Verify they are buffers (not learnable parameters)
+        param_names = [name for name, _ in model.named_parameters()]
+        assert 'y_init' not in param_names, "y_init should be a buffer, not a parameter"
+        assert 'z_init' not in param_names, "z_init should be a buffer, not a parameter"
 
 
 class TestTRMForward:
@@ -242,8 +247,10 @@ class TestParameterCount:
         assert any('network' in name for name in param_names), "Should have network params"
         assert any('output_head' in name for name in param_names), "Should have output_head params"
         assert any('q_head' in name for name in param_names), "Should have q_head params"
-        assert 'y_init' in param_names, "Should have y_init param"
-        assert 'z_init' in param_names, "Should have z_init param"
+
+        # y_init and z_init are now buffers (not parameters), so should NOT be in param list
+        assert 'y_init' not in param_names, "y_init should be a buffer, not a parameter"
+        assert 'z_init' not in param_names, "z_init should be a buffer, not a parameter"
 
 
 class TestMultipleSupervisionSteps:

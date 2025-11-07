@@ -66,7 +66,7 @@ def test_mlpmixer():
     hidden_dim = 512
     batch_size = 8
 
-    layer = MLPMixer(seq_len, hidden_dim)
+    layer = MLPMixer(seq_len)
     x = torch.randn(batch_size, seq_len, hidden_dim)
     out = layer(x)
 
