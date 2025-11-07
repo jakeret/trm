@@ -227,6 +227,9 @@ def train(
     checkpoint_dir = Path("checkpoints")
     checkpoint_dir.mkdir(exist_ok=True)
 
+    # Calculate estimated batches per epoch for progress tracking
+    est_batches_per_epoch = train_metadata.total_groups // batch_size
+
     # Training loop
     print(f"\nStarting training for {max_epochs} epochs...")
     global_step = 0
@@ -283,6 +286,7 @@ def train(
 
             # Update progress bar
             pbar.set_postfix({
+                'batch': f'{num_batches}/{est_batches_per_epoch}',
                 'loss': f'{batch_loss:.4f}',
                 'lr': f'{scheduler.get_last_lr()[0]:.6f}'
             })
