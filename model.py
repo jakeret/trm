@@ -451,13 +451,6 @@ class TRM(nn.Module):
         self.output_head = OutputHead(self.vocab_size)
         self.q_head = QHead()
 
-        # Projection layers for concatenated inputs
-        # When updating z: concat [x, y, z] → 3*512 = 1536 dims
-        # When updating y: concat [y, z] → 2*512 = 1024 dims
-        # Project to 512 dims for network input
-        self.z_proj = nn.Linear(3 * self.hidden_size, self.hidden_size, bias=False)
-        self.y_proj = nn.Linear(2 * self.hidden_size, self.hidden_size, bias=False)
-
         # Learnable initial states [1, 81, 512]
         # These are broadcast to batch size during forward pass
         self.y_init = nn.Parameter(torch.randn(1, self.context_length, self.hidden_size))
@@ -468,8 +461,8 @@ class TRM(nn.Module):
         Perform n=6 latent reasoning steps, then update answer.
 
         Following Algorithm 3:
-        - For i in range(n): z = net(x, y, z)  # x present: update z
-        - y = net(y, z)                         # x absent: update y
+        - For i in range(n): z = net(x + y + z)  # x present: update z
+        - y = net(y + z)                          # x absent: update y
 
         The single network distinguishes between tasks by the input it receives.
 
@@ -483,20 +476,16 @@ class TRM(nn.Module):
         """
         # Latent reasoning: update z n=6 times with x present
         for _ in range(self.n):
-            # Concatenate x, y, z along feature dimension
-            z_input = torch.cat([x, y, z], dim=-1)  # [batch, 81, 1536]
-            # Project to network input size
-            z_projected = self.z_proj(z_input)  # [batch, 81, 512]
+            # Sum x, y, z element-wise (matching paper's ⊕ symbol)
+            z_input = x + y + z  # [batch, 81, 512]
             # Update z through network
-            z = self.network(z_projected)  # [batch, 81, 512]
+            z = self.network(z_input)  # [batch, 81, 512]
 
         # Answer update: update y once with x absent
-        # Concatenate y, z along feature dimension (no x)
-        y_input = torch.cat([y, z], dim=-1)  # [batch, 81, 1024]
-        # Project to network input size
-        y_projected = self.y_proj(y_input)  # [batch, 81, 512]
+        # Sum y, z element-wise (no x)
+        y_input = y + z  # [batch, 81, 512]
         # Update y through network
-        y = self.network(y_projected)  # [batch, 81, 512]
+        y = self.network(y_input)  # [batch, 81, 512]
 
         return y, z
 

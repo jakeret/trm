@@ -41,10 +41,6 @@ class TestTRMInstantiation:
         assert hasattr(model, 'output_head'), "Should have output_head"
         assert hasattr(model, 'q_head'), "Should have q_head"
 
-        # Check projection layers exist
-        assert hasattr(model, 'z_proj'), "Should have z_proj for concatenated inputs"
-        assert hasattr(model, 'y_proj'), "Should have y_proj for concatenated inputs"
-
     def test_learnable_states(self):
         """Test that learnable initial states are correctly initialized."""
         model = TRM()
@@ -246,8 +242,6 @@ class TestParameterCount:
         assert any('network' in name for name in param_names), "Should have network params"
         assert any('output_head' in name for name in param_names), "Should have output_head params"
         assert any('q_head' in name for name in param_names), "Should have q_head params"
-        assert any('z_proj' in name for name in param_names), "Should have z_proj params"
-        assert any('y_proj' in name for name in param_names), "Should have y_proj params"
         assert 'y_init' in param_names, "Should have y_init param"
         assert 'z_init' in param_names, "Should have z_init param"
 
