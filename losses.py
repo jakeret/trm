@@ -77,8 +77,7 @@ def stablemax_cross_entropy(logits, labels, ignore_index=-100):
         Prieto et al., 2025: "Grokking at the edge of numerical stability"
         Specified in TRM paper (page 11): "stable-max loss for improved stability"
     """
-    # Compute log probabilities with float64 for numerical stability
-    logprobs = log_stablemax(logits.to(torch.float64), dim=-1)
+    logprobs = log_stablemax(logits, dim=-1)
 
     # Mask invalid labels
     valid_mask = labels != ignore_index
