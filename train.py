@@ -131,7 +131,11 @@ class EMA:
         self.backup = {}
 
 
-def train():
+def train(
+        max_epochs=60000,
+        batch_size=64,  # Reduced from 768 (paper spec) for MPS memory constraints
+        data_path="./data/sudoku-extreme-1k-aug-1000"
+):
     """Main training function implementing Algorithm 3 from the paper.
 
     All hyperparameters are hardcoded as specified in Page 11:
@@ -159,14 +163,8 @@ def train():
     """
 
     # Hardcoded hyperparameters from Page 11
-    learning_rate = 1e-4
-    weight_decay = 1.0
-    beta1 = 0.9
-    beta2 = 0.95
     warmup_iterations = 2000
-    max_epochs = 1#60000
     max_supervision_steps = 16
-    batch_size = 64  # Reduced from 768 (paper spec) for MPS memory constraints
 
     # Device setup
     if torch.backends.mps.is_available():
@@ -188,9 +186,9 @@ def train():
     # Initialize optimizer (AdamW)
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=learning_rate,
-        betas=(beta1, beta2),
-        weight_decay=weight_decay
+        lr=1e-4,
+        betas=(0.9, 0.95),
+        weight_decay=1.0
     )
 
     # Learning rate warmup scheduler
@@ -209,7 +207,7 @@ def train():
     # Create configuration for dataset
     config = PretrainConfig(
         seed=42,
-        data_path="./data/sudoku-extreme-1k-aug-1000",
+        data_path=data_path,
         global_batch_size=batch_size
     )
 
@@ -238,7 +236,8 @@ def train():
         epoch_loss = 0.0
         num_batches = 0
 
-        for __, batch, __ in tqdm(train_loader, desc=f"Epoch {epoch + 1}/{max_epochs}"):
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{max_epochs}")
+        for __, batch, __ in pbar:
             # Extract input and target from batch
             # batch is a dict with 'inputs' and 'labels' keys from PuzzleDataset
             x_input = batch['inputs'].to(device)  # [B, 81]
@@ -283,7 +282,7 @@ def train():
             num_batches += 1
 
             # Update progress bar
-            tqdm(train_loader, desc=f"Epoch {epoch + 1}/{max_epochs}", leave=False).set_postfix({
+            pbar.set_postfix({
                 'loss': f'{batch_loss:.4f}',
                 'lr': f'{scheduler.get_last_lr()[0]:.6f}'
             })
