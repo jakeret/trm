@@ -181,7 +181,7 @@ class MLPMixer(nn.Module):
     For Sudoku: operates on L=81 positions.
     """
 
-    def __init__(self, seq_len: int, hidden_dim: int, expansion_factor: int = 4, bias: bool = False):
+    def __init__(self, seq_len: int, expansion_factor: int = 4, bias: bool = False):
         """
         Args:
             seq_len: Sequence length (81 for Sudoku)
@@ -257,7 +257,7 @@ class NetworkBlock(nn.Module):
         """Create a single layer with sequence and channel mixing."""
         return nn.ModuleDict({
             'norm1': RMSNorm(self.hidden_size),
-            'mixer': MLPMixer(self.seq_len, self.hidden_size),
+            'mixer': MLPMixer(self.seq_len),
             'norm2': RMSNorm(self.hidden_size),
             'mlp': SwiGLU(self.hidden_size),
         })
@@ -305,12 +305,19 @@ class InputEmbedding(nn.Module):
         self.hidden_size = 512
         self.context_length = 81  # 9x9 grid
 
-        # Token embedding
+        # Token embedding with HRM-style scaled initialization
+        # std = 1 / sqrt(hidden_size) for numerical stability (matches HRM implementation)
         self.token_embedding = nn.Embedding(self.vocab_size, self.hidden_size)
+        embed_init_std = 1.0 / (self.hidden_size ** 0.5)  # ≈ 0.044
+        nn.init.trunc_normal_(self.token_embedding.weight, std=embed_init_std)
 
         # Learnable position embedding [1, 81, 512]
         # "Additional embedding of shape [0, 1, D] added to input" (Page 11)
-        self.position_embedding = nn.Parameter(torch.randn(1, self.context_length, self.hidden_size))
+        # Scaled initialization for numerical stability
+        self.position_embedding = nn.Parameter(
+            torch.empty(1, self.context_length, self.hidden_size)
+        )
+        nn.init.trunc_normal_(self.position_embedding, std=embed_init_std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -451,12 +458,22 @@ class TRM(nn.Module):
         self.output_head = OutputHead(self.vocab_size)
         self.q_head = QHead()
 
-        # Learnable initial states [1, 81, 512]
+        # Fixed initial states [1, 81, 512] (non-learnable buffers, HRM-style)
+        # Initialized with truncated normal (std=1.0) following HRM implementation
         # These are broadcast to batch size during forward pass
-        self.y_init = nn.Parameter(torch.randn(1, self.context_length, self.hidden_size))
-        self.z_init = nn.Parameter(torch.randn(1, self.context_length, self.hidden_size))
+        y_init_tensor = torch.empty(1, self.context_length, self.hidden_size)
+        z_init_tensor = torch.empty(1, self.context_length, self.hidden_size)
+        nn.init.trunc_normal_(y_init_tensor, std=1.0)
+        nn.init.trunc_normal_(z_init_tensor, std=1.0)
+        self.register_buffer('y_init', y_init_tensor, persistent=True)
+        self.register_buffer('z_init', z_init_tensor, persistent=True)
 
-    def latent_recursion(self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def latent_recursion(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            z: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Perform n=6 latent reasoning steps, then update answer.
 
@@ -489,7 +506,12 @@ class TRM(nn.Module):
 
         return y, z
 
-    def deep_recursion(self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+    def deep_recursion(
+            self,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            z: torch.Tensor
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
         """
         Perform T=3 deep recursion cycles.
 
