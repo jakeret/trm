@@ -46,10 +46,11 @@ class TestTRMInstantiation:
         model = TRM()
 
         # Check fixed initial states (buffers, not parameters)
+        # Position-agnostic initialization: single 1D vector broadcast to all positions
         assert hasattr(model, 'y_init'), "Should have y_init buffer"
         assert hasattr(model, 'z_init'), "Should have z_init buffer"
-        assert model.y_init.shape == (1, 81, 512), f"y_init shape should be [1, 81, 512], got {model.y_init.shape}"
-        assert model.z_init.shape == (1, 81, 512), f"z_init shape should be [1, 81, 512], got {model.z_init.shape}"
+        assert model.y_init.shape == (512,), f"y_init shape should be [512], got {model.y_init.shape}"
+        assert model.z_init.shape == (512,), f"z_init shape should be [512], got {model.z_init.shape}"
 
         # Verify they are buffers (not learnable parameters)
         param_names = [name for name, _ in model.named_parameters()]
@@ -72,9 +73,10 @@ class TestTRMForward:
         # Forward pass
         (y, z), y_hat, q_hat = model(x_input)
 
-        # Check output shapes
-        assert y.shape == (batch_size, seq_len, 512), f"y shape should be [8, 81, 512], got {y.shape}"
-        assert z.shape == (batch_size, seq_len, 512), f"z shape should be [8, 81, 512], got {z.shape}"
+        # Check output shapes (states include summary token: 82 = 1 + 81)
+        assert y.shape == (batch_size, 82, 512), f"y shape should be [8, 82, 512], got {y.shape}"
+        assert z.shape == (batch_size, 82, 512), f"z shape should be [8, 82, 512], got {z.shape}"
+        # Output predictions are only for Sudoku tokens (summary token excluded)
         assert y_hat.shape == (batch_size, seq_len, 11), f"y_hat shape should be [8, 81, 11], got {y_hat.shape}"
         assert q_hat.shape == (batch_size, 1), f"q_hat shape should be [8, 1], got {q_hat.shape}"
 
@@ -86,8 +88,10 @@ class TestTRMForward:
             x_input = torch.randint(0, 11, (batch_size, 81))
             (y, z), y_hat, q_hat = model(x_input)
 
-            assert y.shape == (batch_size, 81, 512)
-            assert z.shape == (batch_size, 81, 512)
+            # States include summary token (82 = 1 + 81)
+            assert y.shape == (batch_size, 82, 512)
+            assert z.shape == (batch_size, 82, 512)
+            # Outputs are for Sudoku tokens only
             assert y_hat.shape == (batch_size, 81, 11)
             assert q_hat.shape == (batch_size, 1)
 
@@ -140,28 +144,28 @@ class TestLatentRecursion:
         """Test latent recursion output shapes."""
         model = TRM()
 
-        # Create sample inputs
+        # Create sample inputs (include summary token: 82 = 1 + 81)
         batch_size = 4
-        x = torch.randn(batch_size, 81, 512)
-        y = torch.randn(batch_size, 81, 512)
-        z = torch.randn(batch_size, 81, 512)
+        x = torch.randn(batch_size, 82, 512)
+        y = torch.randn(batch_size, 82, 512)
+        z = torch.randn(batch_size, 82, 512)
 
         # Call latent_recursion
         y_new, z_new = model.latent_recursion(x, y, z)
 
         # Check output shapes
-        assert y_new.shape == (batch_size, 81, 512), f"y_new shape should be [4, 81, 512], got {y_new.shape}"
-        assert z_new.shape == (batch_size, 81, 512), f"z_new shape should be [4, 81, 512], got {z_new.shape}"
+        assert y_new.shape == (batch_size, 82, 512), f"y_new shape should be [4, 82, 512], got {y_new.shape}"
+        assert z_new.shape == (batch_size, 82, 512), f"z_new shape should be [4, 82, 512], got {z_new.shape}"
 
     def test_latent_recursion_updates_states(self):
         """Test that latent recursion updates states."""
         model = TRM()
 
-        # Create sample inputs
+        # Create sample inputs (include summary token: 82 = 1 + 81)
         batch_size = 4
-        x = torch.randn(batch_size, 81, 512)
-        y = torch.randn(batch_size, 81, 512)
-        z = torch.randn(batch_size, 81, 512)
+        x = torch.randn(batch_size, 82, 512)
+        y = torch.randn(batch_size, 82, 512)
+        z = torch.randn(batch_size, 82, 512)
 
         # Call latent_recursion
         y_new, z_new = model.latent_recursion(x, y, z)
@@ -178,18 +182,18 @@ class TestDeepRecursion:
         """Test deep recursion output shapes."""
         model = TRM()
 
-        # Create sample inputs
+        # Create sample inputs (include summary token: 82 = 1 + 81)
         batch_size = 4
-        x = torch.randn(batch_size, 81, 512)
-        y = torch.randn(batch_size, 81, 512)
-        z = torch.randn(batch_size, 81, 512)
+        x = torch.randn(batch_size, 82, 512)
+        y = torch.randn(batch_size, 82, 512)
+        z = torch.randn(batch_size, 82, 512)
 
         # Call deep_recursion
         (y_final, z_final), y_hat, q_hat = model.deep_recursion(x, y, z)
 
-        # Check output shapes
-        assert y_final.shape == (batch_size, 81, 512), f"y_final shape incorrect: {y_final.shape}"
-        assert z_final.shape == (batch_size, 81, 512), f"z_final shape incorrect: {z_final.shape}"
+        # Check output shapes (states include summary token, outputs don't)
+        assert y_final.shape == (batch_size, 82, 512), f"y_final shape incorrect: {y_final.shape}"
+        assert z_final.shape == (batch_size, 82, 512), f"z_final shape incorrect: {z_final.shape}"
         assert y_hat.shape == (batch_size, 81, 11), f"y_hat shape incorrect: {y_hat.shape}"
         assert q_hat.shape == (batch_size, 1), f"q_hat shape incorrect: {q_hat.shape}"
 
@@ -197,11 +201,11 @@ class TestDeepRecursion:
         """Test that deep recursion detaches states."""
         model = TRM()
 
-        # Create sample inputs
+        # Create sample inputs (include summary token: 82 = 1 + 81)
         batch_size = 4
-        x = torch.randn(batch_size, 81, 512)
-        y = torch.randn(batch_size, 81, 512)
-        z = torch.randn(batch_size, 81, 512)
+        x = torch.randn(batch_size, 82, 512)
+        y = torch.randn(batch_size, 82, 512)
+        z = torch.randn(batch_size, 82, 512)
 
         # Call deep_recursion
         (y_final, z_final), y_hat, q_hat = model.deep_recursion(x, y, z)
@@ -311,9 +315,10 @@ class TestPhase4Integration:
         # Forward pass
         (y, z), y_hat, q_hat = model(x_input)
 
-        # Verify all outputs
-        assert y.shape == (batch_size, 81, 512)
-        assert z.shape == (batch_size, 81, 512)
+        # Verify all outputs (states include summary token: 82 = 1 + 81)
+        assert y.shape == (batch_size, 82, 512)
+        assert z.shape == (batch_size, 82, 512)
+        # Predictions are for Sudoku tokens only
         assert y_hat.shape == (batch_size, 81, 11)
         assert q_hat.shape == (batch_size, 1)
 

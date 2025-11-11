@@ -60,17 +60,18 @@ def test_training_step_forward_pass():
     x_input = torch.randint(0, 10, (batch_size, seq_len)).to(device)
     y_true = torch.randint(0, 10, (batch_size, seq_len)).to(device)
 
-    # Initialize y and z
-    y = model.y_init.expand(batch_size, -1, -1)
-    z = model.z_init.expand(batch_size, -1, -1)
+    # Initialize y and z (position-agnostic: broadcast [512] to [batch, 82, 512])
+    y = model.y_init.view(1, 1, -1).expand(batch_size, 82, -1)
+    z = model.z_init.view(1, 1, -1).expand(batch_size, 82, -1)
 
     # Perform one supervision step
     x = model.input_embedding(x_input)
     (y, z), y_hat, q_hat = model.deep_recursion(x, y, z)
 
-    # Check outputs
-    assert y.shape == (batch_size, seq_len, 512), f"y shape should be (2, 81, 512), got {y.shape}"
-    assert z.shape == (batch_size, seq_len, 512), f"z shape should be (2, 81, 512), got {z.shape}"
+    # Check outputs (states include summary token: 82 = 1 + 81)
+    assert y.shape == (batch_size, 82, 512), f"y shape should be (2, 82, 512), got {y.shape}"
+    assert z.shape == (batch_size, 82, 512), f"z shape should be (2, 82, 512), got {z.shape}"
+    # Predictions are for Sudoku tokens only
     assert y_hat.shape == (batch_size, seq_len, 11), f"y_hat shape should be (2, 81, 10), got {y_hat.shape}"
     assert q_hat.shape == (batch_size, 1), f"q_hat shape should be (2, 1), got {q_hat.shape}"
 
@@ -103,9 +104,9 @@ def test_multiple_supervision_steps():
     x_input = torch.randint(0, 10, (batch_size, seq_len)).to(device)
     y_true = torch.randint(0, 10, (batch_size, seq_len)).to(device)
 
-    # Initialize y and z
-    y = model.y_init.expand(batch_size, -1, -1)
-    z = model.z_init.expand(batch_size, -1, -1)
+    # Initialize y and z (position-agnostic: broadcast [512] to [batch, 82, 512])
+    y = model.y_init.view(1, 1, -1).expand(batch_size, 82, -1)
+    z = model.z_init.view(1, 1, -1).expand(batch_size, 82, -1)
 
     # Store initial states
     y_initial = y.clone()
@@ -167,8 +168,9 @@ def test_act_halting_signal():
     seq_len = 81
     x_input = torch.randint(0, 10, (batch_size, seq_len)).to(device)
 
-    y = model.y_init.expand(batch_size, -1, -1)
-    z = model.z_init.expand(batch_size, -1, -1)
+    # Initialize y and z (position-agnostic: broadcast [512] to [batch, 82, 512])
+    y = model.y_init.view(1, 1, -1).expand(batch_size, 82, -1)
+    z = model.z_init.view(1, 1, -1).expand(batch_size, 82, -1)
 
     with torch.no_grad():
         x = model.input_embedding(x_input)

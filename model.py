@@ -232,7 +232,7 @@ class NetworkBlock(nn.Module):
     All hyperparameters hardcoded as specified in paper:
     - num_layers = 2
     - hidden_size = 512
-    - context_length = 81
+    - context_length = 82 (1 summary token + 81 Sudoku tokens)
 
     No bias anywhere (Section 2.1).
     """
@@ -246,7 +246,7 @@ class NetworkBlock(nn.Module):
         # Hardcoded hyperparameters from Table 1, Page 11
         self.hidden_size = 512
         self.num_layers = 2
-        self.seq_len = 81  # 9x9 Sudoku grid
+        self.seq_len = 82  # 1 summary token + 81 Sudoku tokens
 
         # Create layers
         self.layers = nn.ModuleList([
@@ -286,15 +286,20 @@ class InputEmbedding(nn.Module):
     """
     Input embedding for TRM.
 
-    Maps input tokens to hidden dimension and adds position embeddings.
-    As specified in Page 11: "Additional embedding of shape [0, 1, D] added to input"
+    Maps input tokens to hidden dimension and prepends a summary token.
+    NO position embeddings - position information is learned implicitly through MLPMixer.
+
+    Summary token design (matching reference implementation):
+    - Single learnable 512-dim vector (zero-initialized)
+    - Prepended to sequence: [summary, token_0, ..., token_80]
+    - Used by Q-head for halting decisions
 
     All hyperparameters hardcoded:
     - hidden_size = 512
-    - context_length = 81
+    - context_length = 81 (Sudoku tokens only, summary token added separately)
     """
 
-    def __init__(self, vocab_size):
+    def __init__(self, vocab_size, contenxt_length):
         """Initialize input embedding with hardcoded hyperparameters.
         :param vocab_size:
         """
@@ -303,37 +308,46 @@ class InputEmbedding(nn.Module):
         # Hardcoded hyperparameters from Page 11
         self.vocab_size = vocab_size
         self.hidden_size = 512
-        self.context_length = 81  # 9x9 grid
+        self.context_length = contenxt_length
+
+        self.embed_scale = math.sqrt(self.hidden_size)
 
         # Token embedding with HRM-style scaled initialization
         # std = 1 / sqrt(hidden_size) for numerical stability (matches HRM implementation)
         self.token_embedding = nn.Embedding(self.vocab_size, self.hidden_size)
-        embed_init_std = 1.0 / (self.hidden_size ** 0.5)  # ≈ 0.044
+        embed_init_std = 1.0 / self.embed_scale  # ≈ 0.044
         nn.init.trunc_normal_(self.token_embedding.weight, std=embed_init_std)
 
-        # Learnable position embedding [1, 81, 512]
-        # "Additional embedding of shape [0, 1, D] added to input" (Page 11)
-        # Scaled initialization for numerical stability
-        self.position_embedding = nn.Parameter(
-            torch.empty(1, self.context_length, self.hidden_size)
-        )
-        nn.init.trunc_normal_(self.position_embedding, std=embed_init_std)
+        # Summary token: zero-initialized learnable vector [1, 1, 512]
+        # Matches reference implementation (init_std=0)
+        # This token will aggregate global information during recursion
+        self.summary_token = nn.Parameter(torch.zeros(1, 1, self.hidden_size))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Embed input tokens and add position embeddings.
+        Embed input tokens and prepend summary token.
 
         Args:
-            x: Input tokens of shape [batch, seq_len] with values in [0, 10]
+            x: Input tokens of shape [batch, 81] with values in [0, 10]
 
         Returns:
-            Embedded tensor of shape [batch, seq_len, hidden_size]
+            Embedded tensor of shape [batch, 82, 512]
+            where position 0 is summary token, positions 1-81 are Sudoku tokens
         """
-        # Embed tokens: [batch, seq_len] -> [batch, seq_len, hidden_size]
+        batch_size = x.shape[0]
+
+        # Embed tokens: [batch, 81] -> [batch, 81, 512]
         token_emb = self.token_embedding(x)
 
-        # Add position embedding (broadcasted across batch)
-        return token_emb + self.position_embedding
+        # Expand summary token to batch size: [1, 1, 512] -> [batch, 1, 512]
+        summary = self.summary_token.expand(batch_size, -1, -1)
+
+        # Prepend summary token: [batch, 1, 512] + [batch, 81, 512] -> [batch, 82, 512]
+        embedding = torch.cat([summary, token_emb], dim=1)
+
+        # Scale embeddings by sqrt(hidden_size) for numerical stability (HRM-style)
+        # This balances embedding magnitude with initial states and prevents underflow
+        return self.embed_scale * embedding
 
 
 class OutputHead(nn.Module):
@@ -379,6 +393,11 @@ class QHead(nn.Module):
     As specified in Section 4.6 and Algorithm 3.
     Predicts whether the model should halt (solution is correct).
 
+    Design (matching reference implementation):
+    - Takes summary token vector as input (not full sequence)
+    - Summary token is extracted by TRM before passing to Q-head
+    - No pooling needed - operates on single vector per sample
+
     Hardcoded parameters:
     - hidden_size = 512
     - output_dim = 1 (binary halting decision)
@@ -391,24 +410,29 @@ class QHead(nn.Module):
         # Hardcoded hyperparameters
         self.hidden_size = 512
 
-        # No bias as specified in paper Section 2.1
-        self.proj = nn.Linear(self.hidden_size, 1, bias=False)
+        # Q head with bias (special case, differs from paper's general "no bias" rule)
+        # HRM reference implementation uses bias for Q head with special initialization
+        self.proj = nn.Linear(self.hidden_size, 1, bias=True)
+
+        # Special initialization for faster learning during bootstrapping (HRM-style)
+        # Init weights to zero and bias to -5 (predicts low halting probability initially)
+        with torch.no_grad():
+            self.proj.weight.zero_()
+            self.proj.bias.fill_(-5.0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Predict halting probability from hidden states.
+        Predict halting probability from summary token vector.
 
         Args:
-            x: Hidden states of shape [batch, seq_len, hidden_size]
+            x: Summary token hidden state of shape [batch, hidden_size]
+               (NOT the full sequence - summary token pre-extracted by TRM)
 
         Returns:
             Halting logits of shape [batch, 1]
         """
-        # Pool over sequence dimension (mean pooling)
-        pooled = x.mean(dim=1)  # [batch, hidden_size]
-
-        # Project to single logit
-        return self.proj(pooled)  # [batch, 1]
+        # Project summary token to single logit (no pooling needed)
+        return self.proj(x)  # [batch, 1]
 
 
 class TRM(nn.Module):
@@ -440,7 +464,7 @@ class TRM(nn.Module):
     def __init__(
             self,
             vocab_size=11,  # tokens 0-10 (PAD + 0-9)
-            context_length=81  # 9x9 Sudoku grid
+            context_length=81  # 9x9 Sudoku grid (excludes summary token)
     ):
         """Initialize TRM model with hardcoded hyperparameters."""
         super().__init__()
@@ -452,17 +476,21 @@ class TRM(nn.Module):
         self.n = 6  # latent recursions per cycle
         self.T = 3  # deep recursion cycles
 
+        # Sequence length including summary token
+        self.seq_len = context_length + 1  # 82 = 1 summary + 81 Sudoku
+
         # Initialize embeddings, network, heads
-        self.input_embedding = InputEmbedding(self.vocab_size)
+        self.input_embedding = InputEmbedding(self.vocab_size, self.context_length)
         self.network = NetworkBlock()
         self.output_head = OutputHead(self.vocab_size)
         self.q_head = QHead()
 
-        # Fixed initial states [1, 81, 512] (non-learnable buffers, HRM-style)
-        # Initialized with truncated normal (std=1.0) following HRM implementation
-        # These are broadcast to batch size during forward pass
-        y_init_tensor = torch.empty(1, self.context_length, self.hidden_size)
-        z_init_tensor = torch.empty(1, self.context_length, self.hidden_size)
+        # Position-agnostic initial states [512] (matching reference implementation)
+        # Single 1D vector broadcast to all sequence positions
+        # Initialized with truncated normal (std=1.0) following reference implementation
+        # This reduces parameters from 82K to 1K while enforcing position invariance
+        y_init_tensor = torch.empty(self.hidden_size)
+        z_init_tensor = torch.empty(self.hidden_size)
         nn.init.trunc_normal_(y_init_tensor, std=1.0)
         nn.init.trunc_normal_(z_init_tensor, std=1.0)
         self.register_buffer('y_init', y_init_tensor, persistent=True)
@@ -484,25 +512,25 @@ class TRM(nn.Module):
         The single network distinguishes between tasks by the input it receives.
 
         Args:
-            x: Input embeddings [batch, 81, 512]
-            y: Current answer state [batch, 81, 512]
-            z: Latent reasoning state [batch, 81, 512]
+            x: Input embeddings [batch, 82, 512] (includes summary token)
+            y: Current answer state [batch, 82, 512]
+            z: Latent reasoning state [batch, 82, 512]
 
         Returns:
-            Tuple of (updated_y, updated_z), both [batch, 81, 512]
+            Tuple of (updated_y, updated_z), both [batch, 82, 512]
         """
         # Latent reasoning: update z n=6 times with x present
         for _ in range(self.n):
             # Sum x, y, z element-wise (matching paper's ⊕ symbol)
-            z_input = x + y + z  # [batch, 81, 512]
+            z_input = x + y + z  # [batch, 82, 512]
             # Update z through network
-            z = self.network(z_input)  # [batch, 81, 512]
+            z = self.network(z_input)  # [batch, 82, 512]
 
         # Answer update: update y once with x absent
         # Sum y, z element-wise (no x)
-        y_input = y + z  # [batch, 81, 512]
+        y_input = y + z  # [batch, 82, 512]
         # Update y through network
-        y = self.network(y_input)  # [batch, 81, 512]
+        y = self.network(y_input)  # [batch, 82, 512]
 
         return y, z
 
@@ -519,18 +547,19 @@ class TRM(nn.Module):
         - T-1=2 times without gradients
         - 1 time with gradients
         - Detach states after final cycle
-        - Get predictions from final states
+        - Extract summary token and Sudoku states
+        - Get predictions from extracted states
 
         Args:
-            x: Input embeddings [batch, 81, 512]
-            y: Initial answer state [batch, 81, 512]
-            z: Initial reasoning state [batch, 81, 512]
+            x: Input embeddings [batch, 82, 512] (includes summary token)
+            y: Initial answer state [batch, 82, 512]
+            z: Initial reasoning state [batch, 82, 512]
 
         Returns:
             Tuple of:
-            - (y_detached, z_detached): Detached states for next step
-            - y_hat: Prediction logits [batch, 81, vocab_size]
-            - q_hat: Halting logit [batch, 1]
+            - (y_detached, z_detached): Detached states for next step [batch, 82, 512] each
+            - y_hat: Prediction logits [batch, 81, vocab_size] (Sudoku positions only)
+            - q_hat: Halting logit [batch, 1] (from summary token)
         """
         # T-1=2 cycles without gradients
         with torch.no_grad():
@@ -544,9 +573,15 @@ class TRM(nn.Module):
         y_detached = y.detach()
         z_detached = z.detach()
 
-        # Get predictions from final states (before detachment)
-        y_hat = self.output_head(y)  # [batch, 81, vocab_size]
-        q_hat = self.q_head(y)       # [batch, 1]
+        # Extract summary token and Sudoku states for predictions
+        # Position 0: summary token (for Q-head)
+        # Positions 1-81: Sudoku tokens (for output head)
+        summary = y[:, 0]        # [batch, 512]
+        sudoku_states = y[:, 1:]  # [batch, 81, 512]
+
+        # Get predictions from extracted states (before detachment for gradients)
+        y_hat = self.output_head(sudoku_states)  # [batch, 81, vocab_size]
+        q_hat = self.q_head(summary)             # [batch, 1]
 
         return (y_detached, z_detached), y_hat, q_hat
 
@@ -560,36 +595,39 @@ class TRM(nn.Module):
         Main forward pass for one supervision step.
 
         Following Algorithm 3:
-        1. Embed input tokens
+        1. Embed input tokens (adds summary token)
         2. Initialize or reuse states
         3. Perform deep recursion
-        4. Return states and predictions
+        4. Extract summary token and Sudoku states
+        5. Return states and predictions
 
         Supports two modes:
         - **Inference mode** (y=None, z=None): Initializes fresh states from learnable parameters
         - **Training mode** (y, z provided): Reuses states from previous supervision step
 
         Args:
-            x_input: Input token indices [batch, seq_len] with values in [0, 9]
-            y: Optional pre-initialized state [batch, 81, 512]. If None, uses learnable y_init
-            z: Optional pre-initialized state [batch, 81, 512]. If None, uses learnable z_init
+            x_input: Input token indices [batch, 81] with values in [0, 9]
+            y: Optional pre-initialized state [batch, 82, 512]. If None, uses learnable y_init
+            z: Optional pre-initialized state [batch, 82, 512]. If None, uses learnable z_init
 
         Returns:
             Tuple of:
-            - (y, z): Detached states for next supervision step [batch, 81, 512] each
-            - y_hat: Prediction logits [batch, 81, vocab_size]
-            - q_hat: Halting logit [batch, 1]
+            - (y, z): Detached states for next supervision step [batch, 82, 512] each
+            - y_hat: Prediction logits [batch, 81, vocab_size] (Sudoku positions only)
+            - q_hat: Halting logit [batch, 1] (from summary token)
         """
         batch_size = x_input.size(0)
 
-        # Embed input tokens
-        x = self.input_embedding(x_input)  # [batch, 81, 512]
+        # Embed input tokens (adds summary token at position 0)
+        x = self.input_embedding(x_input)  # [batch, 82, 512]
 
-        # Initialize states from learnable parameters or reuse provided states
+        # Initialize states from position-agnostic parameters or reuse provided states
         if y is None:
-            y = self.y_init.expand(batch_size, -1, -1)  # [batch, 81, 512]
+            # Broadcast [512] to [batch, 82, 512] - all positions get same init vector
+            y = self.y_init.view(1, 1, -1).expand(batch_size, self.seq_len, -1)
         if z is None:
-            z = self.z_init.expand(batch_size, -1, -1)  # [batch, 81, 512]
+            # Broadcast [512] to [batch, 82, 512] - all positions get same init vector
+            z = self.z_init.view(1, 1, -1).expand(batch_size, self.seq_len, -1)
 
         # Perform deep recursion
         (y, z), y_hat, q_hat = self.deep_recursion(x, y, z)

@@ -78,8 +78,8 @@ def test_network_block():
     batch_size = 8
 
     block = NetworkBlock()
-    # NetworkBlock has hardcoded seq_len=81, hidden_size=512
-    x = torch.randn(batch_size, 81, 512)
+    # NetworkBlock has hardcoded seq_len=82 (1 summary + 81 Sudoku), hidden_size=512
+    x = torch.randn(batch_size, 82, 512)
     out = block(x)
 
     assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
@@ -91,11 +91,11 @@ def test_input_embedding():
     batch_size = 8
 
     embedding = InputEmbedding(vocab_size=11)
-    # InputEmbedding expects token indices [batch, 81]
+    # InputEmbedding expects token indices [batch, 81] and prepends summary token
     x = torch.randint(0, 10, (batch_size, 81))
     out = embedding(x)
 
-    expected_shape = (batch_size, 81, 512)
+    expected_shape = (batch_size, 82, 512)  # 82 = 1 summary + 81 Sudoku
     assert out.shape == expected_shape, f"Expected shape {expected_shape}, got {out.shape}"
 
 
@@ -117,8 +117,8 @@ def test_qhead():
     batch_size = 8
 
     head = QHead()
-    # QHead expects [batch, seq_len, hidden_size]
-    x = torch.randn(batch_size, 81, 512)
+    # QHead expects [batch, hidden_size] - summary token vector (not full sequence)
+    x = torch.randn(batch_size, 512)
     out = head(x)
 
     expected_shape = (batch_size, 1)
@@ -140,13 +140,17 @@ def test_full_pipeline():
 
     # Full forward pass
     x = input_emb(x_input)
-    assert x.shape == (batch_size, 81, 512)
+    assert x.shape == (batch_size, 82, 512)  # 82 = 1 summary + 81 Sudoku
 
     x = network(x)
-    assert x.shape == (batch_size, 81, 512)
+    assert x.shape == (batch_size, 82, 512)
 
-    y_hat = output_head(x)
+    # Extract summary token and Sudoku states
+    summary = x[:, 0]  # [batch, 512]
+    sudoku_states = x[:, 1:]  # [batch, 81, 512]
+
+    y_hat = output_head(sudoku_states)
     assert y_hat.shape == (batch_size, 81, 11)
 
-    q_hat = q_head(x)
+    q_hat = q_head(summary)
     assert q_hat.shape == (batch_size, 1)
