@@ -118,6 +118,24 @@ def prediction_loss(y_hat, y_true):
     )
     return per_sample_losses.mean()
 
+# def prediction_loss(y_hat, y_true):
+#     """
+#     Softmax cross-entropy loss for prediction accuracy
+#
+#     Args:
+#         y_hat: [B, L, vocab_size] logits from output head
+#         y_true: [B, L] target tokens (ground truth)
+#
+#     Returns:
+#         Scalar loss value
+#
+#     Implementation:
+#         - Reshapes logits to [B*L, vocab_size] and targets to [B*L]
+#         - Computes cross-entropy loss across all positions
+#     """
+#     B, L, V = y_hat.shape
+#     return F.cross_entropy(y_hat.view(B * L, V), y_true.view(B * L).long())
+
 
 def halting_loss(q_hat, y_hat, y_true):
     """
@@ -169,6 +187,8 @@ def compute_loss(y_hat, y_true, q_hat):
         - Computes halting loss (binary cross-entropy)
         - Returns their sum
     """
-    loss = prediction_loss(y_hat, y_true)
-    loss += halting_loss(q_hat, y_hat, y_true)
+    ploss = prediction_loss(y_hat, y_true)
+    hloss = halting_loss(q_hat, y_hat, y_true)
+    loss = ploss + hloss
+    print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f}, loss: {loss.item():.4f}')
     return loss

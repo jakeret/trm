@@ -173,6 +173,8 @@ def train(
         device = torch.device('cuda')
     else:
         device = torch.device('cpu')
+
+    # device = torch.device('cpu')
     print(f"Using device: {device}")
 
     # Initialize model
@@ -262,6 +264,13 @@ def train(
                 # Backward pass
                 loss.backward()
 
+                # # Gradient clipping (critical for stability in deep recursive networks)
+                # grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                #
+                # # Monitor gradient norms for debugging
+                # if grad_norm > 10.0:
+                #     print(f'Warning: Large gradient norm before clipping: {grad_norm:.2f}')
+
                 # Optimizer step
                 optimizer.step()
                 optimizer.zero_grad()
@@ -275,6 +284,7 @@ def train(
 
                 # Accumulate loss
                 batch_loss += loss.item()
+                # print(f'batch_loss: {batch_loss:.4f}')
 
                 # ACT early stopping: halt if q_hat signal is positive
                 if q_hat.mean().item() > 0:
