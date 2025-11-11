@@ -131,6 +131,209 @@ class EMA:
         self.backup = {}
 
 
+def setup_device() -> torch.device:
+    """Select and return the best available device.
+
+    Returns:
+        torch.device: Selected device (MPS, CUDA, or CPU)
+    """
+    if torch.backends.mps.is_available():
+        device = torch.device('mps')
+    elif torch.cuda.is_available():
+        device = torch.device('cuda')
+    else:
+        device = torch.device('cpu')
+
+    print(f"Using device: {device}")
+    return device
+
+
+def create_training_components(device: torch.device):
+    """Initialize model, optimizer, scheduler, and EMA.
+
+    Args:
+        device: Device to place model on
+
+    Returns:
+        tuple: (model, optimizer, scheduler, ema)
+    """
+    # Hardcoded hyperparameters from Page 11
+    learning_rate = 1e-4
+    weight_decay = 1.0
+    betas = (0.9, 0.95)
+    warmup_iterations = 2000
+
+    # Initialize model
+    print("Initializing TRM model...")
+    model = TRM().to(device)
+
+    # Count parameters
+    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Model parameters: {total_params:,} ({total_params/1e6:.1f}M)")
+
+    # Initialize optimizer (AdamW)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=learning_rate,
+        betas=betas,
+        weight_decay=weight_decay
+    )
+
+    # Learning rate warmup scheduler
+    def lr_lambda(step):
+        """Linear warmup for first 2000 steps, then constant."""
+        if step < warmup_iterations:
+            return step / warmup_iterations
+        return 1.0
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    # Initialize EMA
+    print("Initializing EMA...")
+    ema = EMA(model)
+
+    return model, optimizer, scheduler, ema
+
+
+
+def save_checkpoint(
+    checkpoint_dir: Path,
+    epoch: int,
+    global_step: int,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LambdaLR,
+    ema: EMA,
+    loss: float
+):
+    """Save training checkpoint.
+
+    Args:
+        checkpoint_dir: Directory to save checkpoint
+        epoch: Current epoch number
+        global_step: Current global step
+        model: TRM model
+        optimizer: Optimizer
+        scheduler: Learning rate scheduler
+        ema: EMA tracker
+        loss: Current loss value
+    """
+    checkpoint_path = checkpoint_dir / f"checkpoint_epoch_{epoch}.pt"
+    torch.save({
+        'epoch': epoch,
+        'global_step': global_step,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'scheduler_state_dict': scheduler.state_dict(),
+        'ema_shadow': ema.shadow,
+        'loss': loss,
+    }, checkpoint_path)
+    print(f"Saved checkpoint: {checkpoint_path}")
+
+
+def save_ema_checkpoint(
+    checkpoint_dir: Path,
+    epoch: int,
+    global_step: int,
+    model: nn.Module,
+    ema: EMA,
+    loss: float
+):
+    """Save EMA model checkpoint.
+
+    Args:
+        checkpoint_dir: Directory to save checkpoint
+        epoch: Current epoch number
+        global_step: Current global step
+        model: TRM model
+        ema: EMA tracker
+        loss: Current loss value
+    """
+    ema_checkpoint_path = checkpoint_dir / f"checkpoint_ema_epoch_{epoch}.pt"
+
+    # Temporarily apply EMA weights
+    ema.apply_shadow(model)
+    torch.save({
+        'epoch': epoch,
+        'global_step': global_step,
+        'model_state_dict': model.state_dict(),
+        'loss': loss,
+    }, ema_checkpoint_path)
+    ema.restore(model)
+
+    print(f"Saved EMA checkpoint: {ema_checkpoint_path}")
+
+
+def train_one_batch(
+    model: nn.Module,
+    batch: dict,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LambdaLR,
+    ema: EMA,
+    device: torch.device,
+    batch_size: int,
+    max_supervision_steps: int
+) -> float:
+    """Train on a single batch with deep supervision.
+
+    Implements the deep supervision loop from Algorithm 3 (Figure 3, Page 5).
+    Accumulates gradients across multiple supervision steps, then applies
+    single optimizer update per batch.
+
+    Args:
+        model: TRM model
+        batch: Dictionary with 'inputs' and 'labels' keys
+        optimizer: AdamW optimizer
+        scheduler: Learning rate scheduler
+        ema: Exponential moving average tracker
+        device: Device for computation
+        batch_size: Batch size for loss scaling
+        max_supervision_steps: Maximum supervision steps (16)
+
+    Returns:
+        float: Total batch loss (sum across all supervision steps)
+    """
+    # Extract input and target from batch
+    x_input = batch['inputs'].to(device)  # [B, 81]
+    y_true = batch['labels'].to(device)  # [B, 81]
+
+    # Initialize states
+    batch_loss = 0.0
+    y, z = None, None  # Start with fresh initialization
+
+    # Clear gradients before accumulation
+    optimizer.zero_grad()
+
+    for step in range(max_supervision_steps):
+        # Forward pass: embed input, update states, get predictions
+        (y, z), y_hat, q_hat = model(x_input, y, z)
+
+        # Compute loss (returns sum over batch with per-sample normalization)
+        loss = compute_loss(y_hat, y_true, q_hat)
+
+        # Scale and accumulate gradients
+        # Matches reference: (loss / global_batch_size).backward()
+        (loss / batch_size).backward()
+
+        # Accumulate loss for logging
+        batch_loss += loss.item()
+
+        # Note: No early stopping in simplified version
+        # Reference uses per-sample halted flags and breaks when all samples halted
+        # For now, we run all max_supervision_steps for consistency
+
+    # Apply accumulated gradients (single optimizer step per batch)
+    optimizer.step()
+
+    # Update learning rate schedule (once per batch)
+    scheduler.step()
+
+    # Update EMA (once per batch)
+    ema.update(model)
+
+    return batch_loss
+
+
 def train(
         max_epochs=60000,
         batch_size=64,  # Reduced from 768 (paper spec) for MPS memory constraints
@@ -151,70 +354,29 @@ def train(
     Training follows Algorithm 3 (Figure 3, Page 5):
     1. Initialize model, optimizer, EMA
     2. For each batch:
-        - Initialize y, z from model parameters
-        - Deep supervision loop (up to 16 steps):
-            - Embed input
-            - Deep recursion
-            - Compute loss
-            - Update parameters
-            - Update EMA
-            - Check ACT halting signal
+        - Deep supervision loop (up to 16 steps)
+        - Single optimizer update per batch
     3. Periodic evaluation and checkpointing
-    """
 
+    Args:
+        max_epochs: Maximum number of training epochs (default: 60000)
+        batch_size: Batch size (default: 64, paper spec is 768)
+        data_path: Path to training data
+    """
     # Hardcoded hyperparameters from Page 11
-    warmup_iterations = 2000
     max_supervision_steps = 16
 
-    # Device setup
-    if torch.backends.mps.is_available():
-        device = torch.device('mps')
-    elif torch.cuda.is_available():
-        device = torch.device('cuda')
-    else:
-        device = torch.device('cpu')
+    # Setup
+    device = setup_device()
+    model, optimizer, scheduler, ema = create_training_components(device)
 
-    # device = torch.device('cpu')
-    print(f"Using device: {device}")
-
-    # Initialize model
-    print("Initializing TRM model...")
-    model = TRM().to(device)
-
-    # Count parameters
-    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Model parameters: {total_params:,} ({total_params/1e6:.1f}M)")
-
-    # Initialize optimizer (AdamW)
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=1e-4,
-        betas=(0.9, 0.95),
-        weight_decay=1.0
-    )
-
-    # Learning rate warmup scheduler
-    def lr_lambda(step):
-        """Linear warmup for first 2000 steps, then constant."""
-        if step < warmup_iterations:
-            return step / warmup_iterations
-        return 1.0
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-
-    # Initialize EMA
-    print("Initializing EMA...")
-    ema = EMA(model)
-
-    # Create configuration for dataset
+    # Load training data
+    print("Loading training data...")
     config = PretrainConfig(
         seed=42,
         data_path=data_path,
         global_batch_size=batch_size
     )
-
-    # Load training data
-    print("Loading training data...")
     train_loader, train_metadata = create_dataloader(
         config,
         "train",
@@ -222,7 +384,6 @@ def train(
         epochs_per_iter=1,
         global_batch_size=batch_size
     )
-
     print(f"Train metadata: {train_metadata}")
 
     # Create checkpoint directory
@@ -243,51 +404,16 @@ def train(
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{max_epochs}")
         for __, batch, __ in pbar:
-            # Extract input and target from batch
-            # batch is a dict with 'inputs' and 'labels' keys from PuzzleDataset
-            x_input = batch['inputs'].to(device)  # [B, 81]
-            y_true = batch['labels'].to(device)  # [B, 81]
-
-            # Deep supervision loop (Algorithm 3)
-            # Accumulates gradients across multiple supervision steps,
-            # then applies single optimizer update per batch
-            batch_loss = 0.0
-            y, z = None, None  # Start with fresh initialization
-
-            # Clear gradients before accumulation
-            optimizer.zero_grad()
-
-            for step in range(max_supervision_steps):
-                # Forward pass: embed input, update states, get predictions
-                (y, z), y_hat, q_hat = model(x_input, y, z)
-
-                # Compute loss (returns sum over batch with per-sample normalization)
-                loss = compute_loss(y_hat, y_true, q_hat)
-
-                # Scale and accumulate gradients
-                # Matches reference: (loss / global_batch_size).backward()
-                (loss / batch_size).backward()
-
-                # Accumulate loss for logging
-                batch_loss += loss.item()
-
-                # Note: No early stopping in simplified version
-                # Reference uses per-sample halted flags and breaks when all samples halted
-                # For now, we run all max_supervision_steps for consistency
-
-            # Apply accumulated gradients (single optimizer step per batch)
-            optimizer.step()
-
-            # Update learning rate schedule (once per batch)
-            scheduler.step()
-            global_step += 1
-
-            # Update EMA (once per batch)
-            ema.update(model)
+            # Train on single batch with deep supervision
+            batch_loss = train_one_batch(
+                model, batch, optimizer, scheduler, ema,
+                device, batch_size, max_supervision_steps
+            )
 
             # Track statistics
             epoch_loss += batch_loss
             num_batches += 1
+            global_step += 1
 
             # Update progress bar
             pbar.set_postfix({
@@ -306,58 +432,15 @@ def train(
         # Periodic checkpointing and evaluation
         if (epoch + 1) % 1000 == 0:
             print(f"\nSaving checkpoint at epoch {epoch+1}...")
-
-            # Save model checkpoint
-            checkpoint_path = checkpoint_dir / f"checkpoint_epoch_{epoch+1}.pt"
-            torch.save({
-                'epoch': epoch + 1,
-                'global_step': global_step,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'ema_shadow': ema.shadow,
-                'loss': avg_epoch_loss,
-            }, checkpoint_path)
-
-            # Save EMA model separately
-            ema_checkpoint_path = checkpoint_dir / f"checkpoint_ema_epoch_{epoch+1}.pt"
-            ema.apply_shadow(model)
-            torch.save({
-                'epoch': epoch + 1,
-                'global_step': global_step,
-                'model_state_dict': model.state_dict(),
-                'loss': avg_epoch_loss,
-            }, ema_checkpoint_path)
-            ema.restore(model)
-
-            print(f"Checkpoint saved to {checkpoint_path}")
-
-            # TODO: Evaluation will be implemented in Phase 7
-            # For now, just print a message
-            print("Evaluation: TODO (Phase 7)")
+            save_checkpoint(checkpoint_dir, epoch + 1, global_step, model, optimizer, scheduler, ema, avg_epoch_loss)
+            save_ema_checkpoint(checkpoint_dir, epoch + 1, global_step, model, ema, avg_epoch_loss)
 
     print("\nTraining complete!")
 
-    # Save final model
-    final_checkpoint_path = checkpoint_dir / "checkpoint_final.pt"
-    torch.save({
-        'epoch': max_epochs,
-        'global_step': global_step,
-        'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-        'scheduler_state_dict': scheduler.state_dict(),
-        'ema_shadow': ema.shadow,
-    }, final_checkpoint_path)
-
-    # Save final EMA model
-    final_ema_checkpoint_path = checkpoint_dir / "checkpoint_ema_final.pt"
-    ema.apply_shadow(model)
-    torch.save({
-        'epoch': max_epochs,
-        'global_step': global_step,
-        'model_state_dict': model.state_dict(),
-    }, final_ema_checkpoint_path)
-
+    # Save final checkpoints
+    print("Saving final checkpoints...")
+    save_checkpoint(checkpoint_dir, max_epochs, global_step, model, optimizer, scheduler, ema, 0.0)
+    save_ema_checkpoint(checkpoint_dir, max_epochs, global_step, model, ema, 0.0)
     print(f"Final checkpoints saved to {checkpoint_dir}")
 
 
