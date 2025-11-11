@@ -249,46 +249,41 @@ def train(
             y_true = batch['labels'].to(device)  # [B, 81]
 
             # Deep supervision loop (Algorithm 3)
-            # On first step, forward() initializes y, z from learnable parameters
-            # On subsequent steps, forward() reuses states from previous iteration
+            # Accumulates gradients across multiple supervision steps,
+            # then applies single optimizer update per batch
             batch_loss = 0.0
             y, z = None, None  # Start with fresh initialization
+
+            # Clear gradients before accumulation
+            optimizer.zero_grad()
 
             for step in range(max_supervision_steps):
                 # Forward pass: embed input, update states, get predictions
                 (y, z), y_hat, q_hat = model(x_input, y, z)
 
-                # Compute loss
+                # Compute loss (returns sum over batch with per-sample normalization)
                 loss = compute_loss(y_hat, y_true, q_hat)
 
-                # Backward pass
-                loss.backward()
+                # Scale and accumulate gradients
+                # Matches reference: (loss / global_batch_size).backward()
+                (loss / batch_size).backward()
 
-                # # Gradient clipping (critical for stability in deep recursive networks)
-                # grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                #
-                # # Monitor gradient norms for debugging
-                # if grad_norm > 10.0:
-                #     print(f'Warning: Large gradient norm before clipping: {grad_norm:.2f}')
-
-                # Optimizer step
-                optimizer.step()
-                optimizer.zero_grad()
-
-                # Update learning rate
-                scheduler.step()
-                global_step += 1
-
-                # Update EMA
-                ema.update(model)
-
-                # Accumulate loss
+                # Accumulate loss for logging
                 batch_loss += loss.item()
-                # print(f'batch_loss: {batch_loss:.4f}')
 
-                # ACT early stopping: halt if q_hat signal is positive
-                if q_hat.mean().item() > 0:
-                    break
+                # Note: No early stopping in simplified version
+                # Reference uses per-sample halted flags and breaks when all samples halted
+                # For now, we run all max_supervision_steps for consistency
+
+            # Apply accumulated gradients (single optimizer step per batch)
+            optimizer.step()
+
+            # Update learning rate schedule (once per batch)
+            scheduler.step()
+            global_step += 1
+
+            # Update EMA (once per batch)
+            ema.update(model)
 
             # Track statistics
             epoch_loss += batch_loss

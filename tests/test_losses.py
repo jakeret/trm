@@ -60,12 +60,12 @@ def test_compute_loss():
     assert loss.ndim == 0, f"Loss should be scalar, got shape {loss.shape}"
     assert loss.item() > 0, "Loss should be positive"
 
-    # Verify it's sum of both losses
+    # Verify it's sum of both losses with 0.5 weight on halting loss
     pred_loss = prediction_loss(y_hat, y_true)
     halt_loss = halting_loss(q_hat, y_hat, y_true)
-    expected = pred_loss + halt_loss
+    expected = pred_loss + 0.5 * halt_loss
 
-    assert torch.allclose(loss, expected), "Combined loss should equal sum of individual losses"
+    assert torch.allclose(loss, expected), "Combined loss should equal pred_loss + 0.5 * halt_loss"
 
 
 def test_gradient_flow():

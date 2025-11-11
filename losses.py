@@ -58,7 +58,7 @@ def log_stablemax(x, dim=-1):
     return torch.log(s_x / torch.sum(s_x, dim=dim, keepdim=True))
 
 
-def stablemax_cross_entropy(logits, labels, ignore_index=-100):
+def stablemax_cross_entropy(logits, labels, ignore_index=-100, valid_mask=None):
     """
     Stable-max cross-entropy loss.
 
@@ -69,6 +69,7 @@ def stablemax_cross_entropy(logits, labels, ignore_index=-100):
         logits: [N, C] unnormalized logits (C = number of classes)
         labels: [N] target class indices
         ignore_index: Label value to ignore in loss computation
+        valid_mask: [N] optional boolean mask for valid positions (if None, computed from ignore_index)
 
     Returns:
         [N] per-sample cross-entropy losses
@@ -80,7 +81,8 @@ def stablemax_cross_entropy(logits, labels, ignore_index=-100):
     logprobs = log_stablemax(logits, dim=-1)
 
     # Mask invalid labels
-    valid_mask = labels != ignore_index
+    if valid_mask is None:
+        valid_mask = labels != ignore_index
     transformed_labels = torch.where(valid_mask, labels, 0)
 
     # Gather log probabilities for target classes
@@ -96,27 +98,38 @@ def stablemax_cross_entropy(logits, labels, ignore_index=-100):
 
 def prediction_loss(y_hat, y_true):
     """
-    Stable-max cross-entropy loss for prediction accuracy
+    Stable-max cross-entropy loss for prediction accuracy with per-sample normalization
 
     Args:
         y_hat: [B, L, vocab_size] logits from output head
         y_true: [B, L] target tokens (ground truth)
 
     Returns:
-        Scalar loss value
+        Scalar loss value (summed across batch)
 
     Implementation:
-        - Reshapes logits to [B*L, vocab_size] and targets to [B*L]
-        - Computes stable-max cross-entropy loss across all positions
-        - Uses stable-max instead of standard softmax for numerical stability
-        - Returns mean loss over batch (same reduction as F.cross_entropy default)
+        - Computes mask for valid (non-padding) positions
+        - Normalizes loss by valid token count per sample
+        - Returns sum across batch (matches reference implementation)
+        - Pattern: (loss / loss_divisor).sum() from reference line 87
     """
     B, L, V = y_hat.shape
-    per_sample_losses = stablemax_cross_entropy(
+
+    # Compute mask for valid positions (non-padding tokens)
+    mask = (y_true != IGNORE_LABEL_ID)
+    loss_counts = mask.sum(-1)  # [B] - count of valid tokens per sample
+    loss_divisor = loss_counts.clamp_min(1).unsqueeze(-1)  # [B, 1] - avoid division by zero
+
+    # Compute per-position losses [B, L]
+    per_position_losses = stablemax_cross_entropy(
         y_hat.view(B * L, V),
-        y_true.view(B * L).long()
-    )
-    return per_sample_losses.mean()
+        y_true.view(B * L).long(),
+        ignore_index=IGNORE_LABEL_ID,
+        valid_mask=mask.view(B * L)
+    ).view(B, L)
+
+    # Normalize by valid token count per sample, then sum across batch
+    return (per_position_losses / loss_divisor).sum()
 
 # def prediction_loss(y_hat, y_true):
 #     """
@@ -150,12 +163,13 @@ def halting_loss(q_hat, y_hat, y_true):
         y_true: [B, L] ground truth tokens
 
     Returns:
-        Scalar loss value
+        Scalar loss value (summed across batch)
 
     Implementation:
         - Computes argmax prediction from logits
         - Checks if all tokens in sequence match ground truth
-        - Uses binary cross-entropy with logits (no sigmoid needed)
+        - Uses binary cross-entropy with logits and reduction="sum"
+        - Matches reference implementation line 88
     """
     # Get predicted tokens via argmax
     pred = y_hat.argmax(dim=-1)  # [B, L]
@@ -164,15 +178,15 @@ def halting_loss(q_hat, y_hat, y_true):
     # Target is 1.0 if all tokens correct, 0.0 otherwise
     target = (pred == y_true).all(dim=-1).float()  # [B]
 
-    # Binary cross-entropy between halting logit and correctness
-    return F.binary_cross_entropy_with_logits(q_hat.squeeze(-1), target)
+    # Binary cross-entropy between halting logit and correctness (sum reduction)
+    return F.binary_cross_entropy_with_logits(q_hat.squeeze(-1), target, reduction="sum")
 
 
 def compute_loss(y_hat, y_true, q_hat):
     """
     Combined loss function (Algorithm 3 from paper)
 
-    Total loss = prediction_loss + halting_loss
+    Total loss = prediction_loss + 0.5 * halting_loss
 
     Args:
         y_hat: [B, L, vocab_size] prediction logits from output head
@@ -180,15 +194,16 @@ def compute_loss(y_hat, y_true, q_hat):
         q_hat: [B, 1] halting logit from Q head
 
     Returns:
-        Scalar loss value (sum of both losses)
+        Scalar loss value (sum of weighted losses)
 
     Implementation:
-        - Computes prediction loss (cross-entropy)
-        - Computes halting loss (binary cross-entropy)
-        - Returns their sum
+        - Computes prediction loss (stable-max cross-entropy with sum reduction)
+        - Computes halting loss (binary cross-entropy with sum reduction)
+        - Weights halting loss by 0.5 (matches reference line 102)
+        - Returns weighted sum
     """
     ploss = prediction_loss(y_hat, y_true)
     hloss = halting_loss(q_hat, y_hat, y_true)
-    loss = ploss + hloss
-    print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f}, loss: {loss.item():.4f}')
+    loss = ploss + 0.5 * hloss
+    print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f} (weighted: {0.5*hloss:.4f}), Total loss: {loss.item():.4f}')
     return loss

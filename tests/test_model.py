@@ -90,7 +90,7 @@ def test_input_embedding():
     """Test InputEmbedding."""
     batch_size = 8
 
-    embedding = InputEmbedding(vocab_size=11)
+    embedding = InputEmbedding(vocab_size=11, contenxt_length=81)
     # InputEmbedding expects token indices [batch, 81] and prepends summary token
     x = torch.randint(0, 10, (batch_size, 81))
     out = embedding(x)
@@ -130,7 +130,7 @@ def test_full_pipeline():
     batch_size = 8
 
     # Create components
-    input_emb = InputEmbedding(vocab_size=11)
+    input_emb = InputEmbedding(vocab_size=11, contenxt_length=81)
     network = NetworkBlock()
     output_head = OutputHead(vocab_size=11)
     q_head = QHead()
