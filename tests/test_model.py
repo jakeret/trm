@@ -56,7 +56,7 @@ def test_swiglu():
     batch_size = 8
     seq_len = 81
 
-    layer = SwiGLU(dim)
+    layer = SwiGLU(hidden_size=dim, expansion=4.0)
     x = torch.randn(batch_size, seq_len, dim)
     out = layer(x)
 
@@ -69,7 +69,7 @@ def test_mlpmixer():
     hidden_dim = 512
     batch_size = 8
 
-    layer = MLPMixer(seq_len=seq_len, bias=False)
+    layer = MLPMixer(seq_len=seq_len, expansion=4.0)
     x = torch.randn(batch_size, seq_len, hidden_dim)
     out = layer(x)
 

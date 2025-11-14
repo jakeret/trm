@@ -27,6 +27,24 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+def _find_multiple(a, b):
+    """Find the smallest multiple of b that is >= a.
+
+    Used for rounding intermediate dimensions to multiples of specific values
+    (e.g., 256) for better hardware utilization and memory alignment.
+
+    Args:
+        a: The minimum value to round up from
+        b: The multiple to round to
+
+    Returns:
+        Smallest multiple of b that is >= a
+
+    Reference:
+        From TinyRecursiveModels reference implementation
+    """
+    return (-(a // -b)) * b
+
 def trunc_normal_init_(tensor: torch.Tensor, std: float = 1.0, lower: float = -2.0, upper: float = 2.0):
     # NOTE: PyTorch nn.init.trunc_normal_ is not mathematically correct, the std dev is not actually the std dev of initialized tensor
     # This function is a PyTorch version of jax truncated normal init (default init method in flax)
@@ -53,66 +71,6 @@ def trunc_normal_init_(tensor: torch.Tensor, std: float = 1.0, lower: float = -2
             tensor.clip_(lower * comp_std, upper * comp_std)
 
     return tensor
-
-# def trunc_normal_init_(tensor: torch.Tensor, std: float = 1.0, lower: float = -2.0, upper: float = 2.0) -> torch.Tensor:
-#     """
-#     JAX-style truncated normal initialization that maintains exact specified std.
-#
-#     This is mathematically correct truncated normal initialization that compensates
-#     for the truncation to ensure the output has exactly the specified standard deviation.
-#
-#     Unlike PyTorch's built-in trunc_normal_, this implementation matches JAX's behavior
-#     and is critical for recursive models where initialization variance must be precisely controlled.
-#
-#     Args:
-#         tensor: Tensor to initialize in-place
-#         std: Desired standard deviation of the output distribution
-#         lower: Lower truncation bound (in units of std)
-#         upper: Upper truncation bound (in units of std)
-#
-#     Returns:
-#         The initialized tensor (same object as input, modified in-place)
-#
-#     Reference:
-#         Copied from TinyRecursiveModels/models/common.py (lines 7-32)
-#         Used in the reference TRM implementation for all weight initialization
-#     """
-#     if std == 0:
-#         return tensor.zero_()
-#
-#     # Standard normal CDF and PDF values at truncation points
-#     sqrt2 = math.sqrt(2.0)
-#     def norm_cdf(x):
-#         return 0.5 * (1.0 + math.erf(x / sqrt2))
-#
-#     def norm_pdf(x):
-#         return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
-#
-#     # Calculate CDF and PDF at truncation bounds
-#     cdf_l = norm_cdf(lower)
-#     cdf_u = norm_cdf(upper)
-#     pdf_l = norm_pdf(lower)
-#     pdf_u = norm_pdf(upper)
-#
-#     # Normalization constant
-#     z = cdf_u - cdf_l
-#
-#     # Compensated std to account for truncation
-#     # This ensures output std matches the specified std parameter
-#     comp_std = std / math.sqrt(1 - (upper * pdf_u - lower * pdf_l) / z - ((pdf_u - pdf_l) / z) ** 2)
-#
-#     # Generate uniform samples and transform to truncated normal
-#     with torch.no_grad():
-#         # Uniform in [cdf_l, cdf_u]
-#         tensor.uniform_(cdf_l, cdf_u)
-#
-#         # Inverse CDF transform (probit function)
-#         tensor.erfinv_()
-#
-#         # Scale to truncated normal with compensated std
-#         tensor.mul_(sqrt2 * comp_std)
-#
-#     return tensor
 
 
 class CastedLinear(nn.Module):
@@ -265,47 +223,53 @@ class RotaryEmbedding(nn.Module):
 
 class SwiGLU(nn.Module):
     """
-    SwiGLU activation function.
+    SwiGLU activation function with fused gate/up projection.
 
     As specified in Section 2.1 of the paper (from HRM).
     Combines Swish (SiLU) activation with Gated Linear Unit.
 
-    Formula: SwiGLU(x) = Swish(xW) ⊙ (xV)
-    where ⊙ is element-wise multiplication.
+    This implementation uses a fused projection pattern for memory efficiency:
+    - Single projection to 2*intermediate_dim, then chunk into gate and up
+    - More efficient than separate projections (reduces memory allocations)
+
+    Formula: SwiGLU(x) = down_proj(silu(gate) ⊙ up)
+    where gate, up = gate_up_proj(x).chunk(2)
+
+    Reference:
+        From TinyRecursiveModels reference implementation
+        Common optimization in LLaMA and other modern transformers
     """
 
-    def __init__(self, dim: int, hidden_dim: int = None, bias: bool = False):
+    def __init__(self, hidden_size: int, expansion: float):
         """
         Args:
-            dim: Input dimension
-            hidden_dim: Hidden dimension (defaults to 4 * dim, standard FFN expansion)
-            bias: Whether to use bias (False as specified in paper)
+            hidden_size: Input/output dimension
+            expansion: Expansion factor for intermediate dimension
+                      Calculates intermediate as: round(expansion * hidden_size * 2/3)
+                      then rounds up to nearest multiple of 256
         """
         super().__init__()
-        if hidden_dim is None:
-            hidden_dim = 4 * dim
+        # Calculate intermediate dimension with 2/3 scaling factor
+        # Round to nearest multiple of 256 for hardware efficiency
+        inter = _find_multiple(round(expansion * hidden_size * 2 / 3), 256)
 
-        # Two projections: one for gate, one for value
-        # No bias as specified in paper Section 2.1
-        # CastedLinear automatically applies LeCun normal initialization
-        self.w = CastedLinear(dim, hidden_dim, bias=bias)
-        self.v = CastedLinear(dim, hidden_dim, bias=bias)
-        self.output = CastedLinear(hidden_dim, dim, bias=bias)
+        # Fused projection: projects to 2*inter, then chunks into gate and up
+        # More memory efficient than two separate projections
+        self.gate_up_proj = CastedLinear(hidden_size, inter * 2, bias=False)
+        self.down_proj = CastedLinear(inter, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            x: Input tensor of shape [..., dim]
+            x: Input tensor of shape [..., hidden_size]
 
         Returns:
             Activated tensor of same shape as input
         """
-        # Apply SiLU (Swish) activation to gate
-        gate = F.silu(self.w(x))
-        # Element-wise multiply with value projection
-        hidden = gate * self.v(x)
-        # Project back to input dimension
-        return self.output(hidden)
+        # Single fused projection, then split
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        # Apply SiLU to gate, multiply with up, project down
+        return self.down_proj(F.silu(gate) * up)
 
 
 class MLPMixer(nn.Module):
@@ -322,12 +286,12 @@ class MLPMixer(nn.Module):
 
     Args:
         seq_len: Sequence length (dimension to mix across)
-        bias: Whether to use bias in linear layers (default: False)
+        expansion: Expansion factor for SwiGLU (default: 4.0)
     """
 
-    def __init__(self, seq_len: int, bias: bool = False):
+    def __init__(self, seq_len: int, expansion: float = 4.0):
         super().__init__()
-        self.swiglu = SwiGLU(dim=seq_len, hidden_dim=None, bias=bias)
+        self.swiglu = SwiGLU(hidden_size=seq_len, expansion=expansion)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply token mixing.
@@ -373,7 +337,7 @@ class NetworkBlock(nn.Module):
         # Hardcoded hyperparameters from Table 1, Page 11
         self.hidden_size = 512
         self.num_layers = 2
-        self.seq_len = 82  # 1 summary token + 81 Sudoku tokens
+        self.seq_len = 1 + 81  # 1 summary token + 81 Sudoku tokens
         self.norm_eps = 1e-5  # Epsilon for rms_norm (matching reference)
 
         # Create layers
@@ -390,8 +354,8 @@ class NetworkBlock(nn.Module):
         - mlp: SwiGLU for channel mixing (operates on hidden dimension H=512)
         """
         return nn.ModuleDict({
-            'mixer': MLPMixer(seq_len=self.seq_len, bias=False),
-            'mlp': SwiGLU(dim=self.hidden_size, hidden_dim=None, bias=False),
+            'mixer': MLPMixer(seq_len=self.seq_len, expansion=4.0),
+            'mlp': SwiGLU(hidden_size=self.hidden_size, expansion=4.0),
         })
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
