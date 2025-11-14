@@ -27,38 +27,174 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+def trunc_normal_init_(tensor: torch.Tensor, std: float = 1.0, lower: float = -2.0, upper: float = 2.0):
+    # NOTE: PyTorch nn.init.trunc_normal_ is not mathematically correct, the std dev is not actually the std dev of initialized tensor
+    # This function is a PyTorch version of jax truncated normal init (default init method in flax)
+    # https://github.com/jax-ml/jax/blob/main/jax/_src/random.py#L807-L848
+    # https://github.com/jax-ml/jax/blob/main/jax/_src/nn/initializers.py#L162-L199
 
-class RMSNorm(nn.Module):
+    with torch.no_grad():
+        if std == 0:
+            tensor.zero_()
+        else:
+            sqrt2 = math.sqrt(2)
+            a = math.erf(lower / sqrt2)
+            b = math.erf(upper / sqrt2)
+            z = (b - a) / 2
+
+            c = (2 * math.pi) ** -0.5
+            pdf_u = c * math.exp(-0.5 * lower ** 2)
+            pdf_l = c * math.exp(-0.5 * upper ** 2)
+            comp_std = std / math.sqrt(1 - (upper * pdf_u - lower * pdf_l) / z - ((pdf_u - pdf_l) / z) ** 2)
+
+            tensor.uniform_(a, b)
+            tensor.erfinv_()
+            tensor.mul_(sqrt2 * comp_std)
+            tensor.clip_(lower * comp_std, upper * comp_std)
+
+    return tensor
+
+# def trunc_normal_init_(tensor: torch.Tensor, std: float = 1.0, lower: float = -2.0, upper: float = 2.0) -> torch.Tensor:
+#     """
+#     JAX-style truncated normal initialization that maintains exact specified std.
+#
+#     This is mathematically correct truncated normal initialization that compensates
+#     for the truncation to ensure the output has exactly the specified standard deviation.
+#
+#     Unlike PyTorch's built-in trunc_normal_, this implementation matches JAX's behavior
+#     and is critical for recursive models where initialization variance must be precisely controlled.
+#
+#     Args:
+#         tensor: Tensor to initialize in-place
+#         std: Desired standard deviation of the output distribution
+#         lower: Lower truncation bound (in units of std)
+#         upper: Upper truncation bound (in units of std)
+#
+#     Returns:
+#         The initialized tensor (same object as input, modified in-place)
+#
+#     Reference:
+#         Copied from TinyRecursiveModels/models/common.py (lines 7-32)
+#         Used in the reference TRM implementation for all weight initialization
+#     """
+#     if std == 0:
+#         return tensor.zero_()
+#
+#     # Standard normal CDF and PDF values at truncation points
+#     sqrt2 = math.sqrt(2.0)
+#     def norm_cdf(x):
+#         return 0.5 * (1.0 + math.erf(x / sqrt2))
+#
+#     def norm_pdf(x):
+#         return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+#
+#     # Calculate CDF and PDF at truncation bounds
+#     cdf_l = norm_cdf(lower)
+#     cdf_u = norm_cdf(upper)
+#     pdf_l = norm_pdf(lower)
+#     pdf_u = norm_pdf(upper)
+#
+#     # Normalization constant
+#     z = cdf_u - cdf_l
+#
+#     # Compensated std to account for truncation
+#     # This ensures output std matches the specified std parameter
+#     comp_std = std / math.sqrt(1 - (upper * pdf_u - lower * pdf_l) / z - ((pdf_u - pdf_l) / z) ** 2)
+#
+#     # Generate uniform samples and transform to truncated normal
+#     with torch.no_grad():
+#         # Uniform in [cdf_l, cdf_u]
+#         tensor.uniform_(cdf_l, cdf_u)
+#
+#         # Inverse CDF transform (probit function)
+#         tensor.erfinv_()
+#
+#         # Scale to truncated normal with compensated std
+#         tensor.mul_(sqrt2 * comp_std)
+#
+#     return tensor
+
+
+class CastedLinear(nn.Module):
     """
-    Root Mean Square Layer Normalization.
+    Self-initializing Linear layer with LeCun normal initialization.
 
-    As specified in Section 2.1 of the paper (from HRM).
-    Normalizes activations using RMS instead of mean and variance.
+    Drop-in replacement for nn.Linear that automatically applies proper initialization:
+    - Weight: truncated normal with std = 1/sqrt(in_features) (LeCun fan-in scaling)
+    - Bias: zero initialization
+
+    Also provides automatic dtype casting in forward pass for mixed precision training.
+
+    Reference:
+        From TinyRecursiveModels/models/layers.py (lines 44-60)
+        Used throughout TRM to eliminate repetitive initialization code
     """
 
-    def __init__(self, dim: int, eps: float = 1e-6):
-        """
+    def __init__(self, in_features: int, out_features: int, bias: bool):
+        """Initialize CastedLinear with automatic LeCun normal initialization.
+
         Args:
-            dim: Feature dimension to normalize
-            eps: Small constant for numerical stability
+            in_features: Input dimension (used for LeCun scaling: std = 1/sqrt(in_features))
+            out_features: Output dimension
+            bias: Whether to include bias term (auto-initialized to zero if True)
         """
         super().__init__()
-        self.eps = eps
-        # Learnable scale parameter
-        self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
+        # Weight initialized with truncated LeCun normal (std = 1/sqrt(fan_in))
+        self.weight = nn.Parameter(
+            trunc_normal_init_(
+                torch.empty((out_features, in_features)),
+                std=1.0 / (in_features ** 0.5)
+            )
+        )
+
+        # Bias initialized to zero if enabled
+        self.bias = None
+        if bias:
+            self.bias = nn.Parameter(torch.zeros((out_features,)))
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        """Forward pass with automatic dtype casting for mixed precision.
+
         Args:
-            x: Input tensor of shape [..., dim]
+            input: Input tensor of shape [..., in_features]
 
         Returns:
-            Normalized tensor of same shape as input
+            Output tensor of shape [..., out_features]
         """
-        # Compute RMS: sqrt(mean(x^2))
-        rms = torch.sqrt(torch.mean(x ** 2, dim=-1, keepdim=True) + self.eps)
-        # Normalize and scale
-        return self.weight * (x / rms)
+        # Cast weight and bias to match input dtype for mixed precision support
+        weight = self.weight.to(input.dtype)
+        bias = self.bias.to(input.dtype) if self.bias is not None else None
+        return F.linear(input, weight, bias=bias)
+
+
+def rms_norm(hidden_states: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    """
+    Functional RMSNorm matching reference implementation.
+
+    Root Mean Square Layer Normalization without learnable parameters.
+    Casts to float32 for numerical stability, then back to input dtype.
+
+    As specified in Section 2.1 of the paper (from HRM) and matching
+    the reference TinyRecursiveModels implementation.
+
+    Args:
+        hidden_states: Input tensor of shape [..., dim]
+        eps: Small constant for numerical stability (default: 1e-5)
+
+    Returns:
+        Normalized tensor of same shape and dtype as input
+
+    Reference:
+        TinyRecursiveModels/models/layers.py lines 163-169
+    """
+    input_dtype = hidden_states.dtype
+    hidden_states = hidden_states.to(torch.float32)
+
+    variance = hidden_states.square().mean(-1, keepdim=True)
+    hidden_states = hidden_states * torch.rsqrt(variance + eps)
+
+    return hidden_states.to(input_dtype)
 
 
 class RotaryEmbedding(nn.Module):
@@ -151,9 +287,10 @@ class SwiGLU(nn.Module):
 
         # Two projections: one for gate, one for value
         # No bias as specified in paper Section 2.1
-        self.w = nn.Linear(dim, hidden_dim, bias=bias)
-        self.v = nn.Linear(dim, hidden_dim, bias=bias)
-        self.output = nn.Linear(hidden_dim, dim, bias=bias)
+        # CastedLinear automatically applies LeCun normal initialization
+        self.w = CastedLinear(dim, hidden_dim, bias=bias)
+        self.v = CastedLinear(dim, hidden_dim, bias=bias)
+        self.output = CastedLinear(hidden_dim, dim, bias=bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -169,52 +306,6 @@ class SwiGLU(nn.Module):
         hidden = gate * self.v(x)
         # Project back to input dimension
         return self.output(hidden)
-
-
-class MLPMixer(nn.Module):
-    """
-    MLP-Mixer layer for sequence mixing.
-
-    As specified in Section 4.5 for Sudoku-Extreme (no self-attention).
-    Applies MLP on the sequence dimension (not the channel dimension).
-
-    For Sudoku: operates on L=81 positions.
-    """
-
-    def __init__(self, seq_len: int, expansion_factor: int = 4, bias: bool = False):
-        """
-        Args:
-            seq_len: Sequence length (81 for Sudoku)
-            hidden_dim: Hidden dimension (512 for TRM)
-            expansion_factor: Expansion factor for hidden layer
-            bias: Whether to use bias (False as specified in paper)
-        """
-        super().__init__()
-        expanded_dim = expansion_factor * seq_len
-
-        # MLP that operates on sequence dimension
-        # No bias as specified in paper
-        self.fc1 = nn.Linear(seq_len, expanded_dim, bias=bias)
-        self.fc2 = nn.Linear(expanded_dim, seq_len, bias=bias)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: Input tensor of shape [batch, seq_len, hidden_dim]
-
-        Returns:
-            Mixed tensor of same shape as input
-        """
-        # Transpose to [batch, hidden_dim, seq_len] to apply MLP on sequence dim
-        x = x.transpose(1, 2)
-
-        # Apply MLP with GELU activation
-        x = self.fc1(x)
-        x = F.gelu(x)
-        x = self.fc2(x)
-
-        # Transpose back to [batch, seq_len, hidden_dim]
-        return x.transpose(1, 2)
 
 
 class NetworkBlock(nn.Module):
@@ -247,6 +338,7 @@ class NetworkBlock(nn.Module):
         self.hidden_size = 512
         self.num_layers = 2
         self.seq_len = 82  # 1 summary token + 81 Sudoku tokens
+        self.norm_eps = 1e-5  # Epsilon for rms_norm (matching reference)
 
         # Create layers
         self.layers = nn.ModuleList([
@@ -254,17 +346,25 @@ class NetworkBlock(nn.Module):
         ])
 
     def _create_layer(self):
-        """Create a single layer with sequence and channel mixing."""
+        """
+        Create a single layer with sequence and channel mixing.
+
+        Both use SwiGLU (matching reference implementation):
+        - mixer: SwiGLU operating on sequence dimension (L=82)
+        - mlp: SwiGLU operating on hidden dimension (H=512)
+        """
         return nn.ModuleDict({
-            'norm1': RMSNorm(self.hidden_size),
-            'mixer': MLPMixer(self.seq_len),
-            'norm2': RMSNorm(self.hidden_size),
-            'mlp': SwiGLU(self.hidden_size),
+            'mixer': SwiGLU(dim=self.seq_len, hidden_dim=None, bias=False),
+            'mlp': SwiGLU(dim=self.hidden_size, hidden_dim=None, bias=False),
         })
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass through 2-layer network.
+        Forward pass through 2-layer network with post-norm and transpose pattern.
+
+        Matches reference implementation:
+        - Sequence mixing: transpose [B,L,H] -> [B,H,L], apply SwiGLU, post-norm
+        - Channel mixing: apply SwiGLU on [B,L,H], post-norm
 
         Args:
             x: Input tensor of shape [batch, seq_len, hidden_size]
@@ -273,11 +373,15 @@ class NetworkBlock(nn.Module):
             Output tensor of same shape as input
         """
         for layer in self.layers:
-            # Sequence mixing with residual connection
-            x = x + layer['mixer'](layer['norm1'](x))
+            # Sequence mixing: transpose, apply SwiGLU on L dimension
+            x_t = x.transpose(1, 2)  # [B, L, H] -> [B, H, L]
+            out = layer['mixer'](x_t)
+            x = rms_norm(x_t + out, eps=self.norm_eps)
+            x = x.transpose(1, 2)  # [B, H, L] -> [B, L, H]
 
-            # Channel mixing with residual connection
-            x = x + layer['mlp'](layer['norm2'](x))
+            # Channel mixing: apply SwiGLU on H dimension
+            out = layer['mlp'](x)
+            x = rms_norm(x + out, eps=self.norm_eps)
 
         return x
 
@@ -316,7 +420,7 @@ class InputEmbedding(nn.Module):
         # std = 1 / sqrt(hidden_size) for numerical stability (matches HRM implementation)
         self.token_embedding = nn.Embedding(self.vocab_size, self.hidden_size)
         embed_init_std = 1.0 / self.embed_scale  # ≈ 0.044
-        nn.init.trunc_normal_(self.token_embedding.weight, std=embed_init_std)
+        trunc_normal_init_(self.token_embedding.weight, std=embed_init_std)
 
         # Summary token: zero-initialized learnable vector [1, 1, 512]
         # Matches reference implementation (init_std=0)
@@ -371,7 +475,8 @@ class OutputHead(nn.Module):
         self.vocab_size = vocab_size
 
         # No bias as specified in paper Section 2.1
-        self.proj = nn.Linear(self.hidden_size, self.vocab_size, bias=False)
+        # CastedLinear automatically applies LeCun normal initialization
+        self.proj = CastedLinear(self.hidden_size, self.vocab_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -491,8 +596,8 @@ class TRM(nn.Module):
         # This reduces parameters from 82K to 1K while enforcing position invariance
         y_init_tensor = torch.empty(self.hidden_size)
         z_init_tensor = torch.empty(self.hidden_size)
-        nn.init.trunc_normal_(y_init_tensor, std=1.0)
-        nn.init.trunc_normal_(z_init_tensor, std=1.0)
+        trunc_normal_init_(y_init_tensor, std=1.0)
+        trunc_normal_init_(z_init_tensor, std=1.0)
         self.register_buffer('y_init', y_init_tensor, persistent=True)
         self.register_buffer('z_init', z_init_tensor, persistent=True)
 
