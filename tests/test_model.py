@@ -10,7 +10,7 @@ Run with: pytest tests/test_model.py -v
 import torch
 import pytest
 from model import (
-    RMSNorm,
+    rms_norm,
     RotaryEmbedding,
     SwiGLU,
     MLPMixer,
@@ -22,16 +22,19 @@ from model import (
 
 
 def test_rmsnorm():
-    """Test RMSNorm layer."""
+    """Test functional rms_norm."""
     dim = 512
     batch_size = 8
     seq_len = 81
 
-    layer = RMSNorm(dim)
     x = torch.randn(batch_size, seq_len, dim)
-    out = layer(x)
+    out = rms_norm(x, eps=1e-5)
 
     assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
+    # Verify it's properly normalized (variance should be close to 1)
+    variance = out.float().square().mean(-1)
+    assert torch.allclose(variance, torch.ones_like(variance), rtol=1e-3), \
+        f"Expected variance ~1.0, got {variance.mean().item():.4f}"
 
 
 def test_rotary_embedding():
@@ -61,12 +64,12 @@ def test_swiglu():
 
 
 def test_mlpmixer():
-    """Test MLPMixer layer."""
-    seq_len = 81
+    """Test MLPMixer token mixing module."""
+    seq_len = 82
     hidden_dim = 512
     batch_size = 8
 
-    layer = MLPMixer(seq_len)
+    layer = MLPMixer(seq_len=seq_len, bias=False)
     x = torch.randn(batch_size, seq_len, hidden_dim)
     out = layer(x)
 

@@ -308,6 +308,42 @@ class SwiGLU(nn.Module):
         return self.output(hidden)
 
 
+class MLPMixer(nn.Module):
+    """MLP-Mixer for token/sequence dimension mixing.
+
+    Implements token mixing via transpose + SwiGLU pattern:
+    - Transpose: [B,L,H] -> [B,H,L] to make sequence dimension accessible
+    - Apply SwiGLU on sequence dimension (treats L as feature dim)
+    - Transpose back: [B,H,L] -> [B,L,H]
+
+    This allows information mixing across the sequence/token dimension,
+    matching the MLP-Mixer architecture pattern from:
+    "MLP-Mixer: An all-MLP Architecture for Vision" (Tolstikhin et al., 2021)
+
+    Args:
+        seq_len: Sequence length (dimension to mix across)
+        bias: Whether to use bias in linear layers (default: False)
+    """
+
+    def __init__(self, seq_len: int, bias: bool = False):
+        super().__init__()
+        self.swiglu = SwiGLU(dim=seq_len, hidden_dim=None, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply token mixing.
+
+        Args:
+            x: [B, L, H] input tensor
+
+        Returns:
+            [B, L, H] output with token mixing applied
+        """
+        x = x.transpose(1, 2)  # [B,L,H] -> [B,H,L]
+        x = self.swiglu(x)     # Apply SwiGLU on L dimension
+        x = x.transpose(1, 2)  # [B,H,L] -> [B,L,H]
+        return x
+
+
 class NetworkBlock(nn.Module):
     """
     2-layer network block for TRM.
@@ -347,24 +383,25 @@ class NetworkBlock(nn.Module):
 
     def _create_layer(self):
         """
-        Create a single layer with sequence and channel mixing.
+        Create a single layer with token and channel mixing.
 
-        Both use SwiGLU (matching reference implementation):
-        - mixer: SwiGLU operating on sequence dimension (L=82)
-        - mlp: SwiGLU operating on hidden dimension (H=512)
+        Following MLP-Mixer architecture pattern:
+        - mixer: MLPMixer for token mixing (operates on sequence dimension L=82)
+        - mlp: SwiGLU for channel mixing (operates on hidden dimension H=512)
         """
         return nn.ModuleDict({
-            'mixer': SwiGLU(dim=self.seq_len, hidden_dim=None, bias=False),
+            'mixer': MLPMixer(seq_len=self.seq_len, bias=False),
             'mlp': SwiGLU(dim=self.hidden_size, hidden_dim=None, bias=False),
         })
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass through 2-layer network with post-norm and transpose pattern.
+        Forward pass through 2-layer network with post-norm pattern.
 
-        Matches reference implementation:
-        - Sequence mixing: transpose [B,L,H] -> [B,H,L], apply SwiGLU, post-norm
-        - Channel mixing: apply SwiGLU on [B,L,H], post-norm
+        Follows MLP-Mixer architecture:
+        - Token mixing: MLPMixer mixes information across sequence dimension
+        - Channel mixing: SwiGLU mixes information across hidden dimension
+        Both use post-norm (norm after residual connection).
 
         Args:
             x: Input tensor of shape [batch, seq_len, hidden_size]
@@ -373,13 +410,11 @@ class NetworkBlock(nn.Module):
             Output tensor of same shape as input
         """
         for layer in self.layers:
-            # Sequence mixing: transpose, apply SwiGLU on L dimension
-            x_t = x.transpose(1, 2)  # [B, L, H] -> [B, H, L]
-            out = layer['mixer'](x_t)
-            x = rms_norm(x_t + out, eps=self.norm_eps)
-            x = x.transpose(1, 2)  # [B, H, L] -> [B, L, H]
+            # Token mixing
+            out = layer['mixer'](x)
+            x = rms_norm(x + out, eps=self.norm_eps)
 
-            # Channel mixing: apply SwiGLU on H dimension
+            # Channel mixing
             out = layer['mlp'](x)
             x = rms_norm(x + out, eps=self.norm_eps)
 

@@ -158,9 +158,6 @@ def create_training_components(device: torch.device):
         tuple: (model, optimizer, scheduler, ema)
     """
     # Hardcoded hyperparameters from Page 11
-    learning_rate = 1e-4
-    weight_decay = 1.0
-    betas = (0.9, 0.95)
     warmup_iterations = 2000
 
     # Initialize model
@@ -174,9 +171,9 @@ def create_training_components(device: torch.device):
     # Initialize optimizer (AdamW)
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=learning_rate,
-        betas=betas,
-        weight_decay=weight_decay
+        lr=1e-4,
+        betas=(0.9, 0.95),
+        weight_decay=1.0
     )
 
     # Learning rate warmup scheduler
@@ -312,15 +309,23 @@ def train_one_batch(
         loss = compute_loss(y_hat, y_true, q_hat)
 
         # Scale and accumulate gradients
-        # Matches reference: (loss / global_batch_size).backward()
-        (loss / batch_size).backward()
+        # Divide by batch_size AND max_supervision_steps to average gradients
+        # across both batch samples and supervision steps
+        (loss / (batch_size * max_supervision_steps)).backward()
+
+        # # Detach states to prevent gradient computation through all previous steps
+        # # This is CRITICAL for numerical stability during deep supervision
+        # # Without detachment, the computational graph grows with each step, leading to:
+        # # 1. Memory issues 2. Numerical instability 3. State explosion
+        # y = y.detach()
+        # z = z.detach()
 
         # Accumulate loss for logging
         batch_loss += loss.item()
 
-        # Note: No early stopping in simplified version
-        # Reference uses per-sample halted flags and breaks when all samples halted
-        # For now, we run all max_supervision_steps for consistency
+    # Note: No early stopping in simplified version
+    # Reference uses per-sample halted flags and breaks when all samples halted
+    # For now, we run all max_supervision_steps for consistency
 
     # Apply accumulated gradients (single optimizer step per batch)
     optimizer.step()
@@ -336,7 +341,7 @@ def train_one_batch(
 
 def train(
         max_epochs=60000,
-        batch_size=64,  # Reduced from 768 (paper spec) for MPS memory constraints
+        batch_size=32,  # Reduced from 768 (paper spec) for MPS memory constraints
         data_path="./data/sudoku-extreme-1k-aug-1000"
 ):
     """Main training function implementing Algorithm 3 from the paper.
