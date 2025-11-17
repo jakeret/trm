@@ -14,7 +14,7 @@ import torch.nn.functional as F
 IGNORE_LABEL_ID = -100
 
 
-def s(x, epsilon=1e-30):
+def s(x: torch.Tensor, epsilon: float = 1e-30) -> torch.Tensor:
     """
     Stable transformation function for stable-max loss.
 
@@ -41,7 +41,7 @@ def s(x, epsilon=1e-30):
     )
 
 
-def log_stablemax(x, dim=-1):
+def log_stablemax(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """
     Compute log probabilities using stable-max transformation.
 
@@ -58,7 +58,11 @@ def log_stablemax(x, dim=-1):
     return torch.log(s_x / torch.sum(s_x, dim=dim, keepdim=True))
 
 
-def stablemax_cross_entropy(logits, labels, ignore_index=-100, valid_mask=None):
+def stablemax_cross_entropy(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    valid_mask: torch.Tensor | None = None
+) -> torch.Tensor:
     """
     Stable-max cross-entropy loss.
 
@@ -82,7 +86,7 @@ def stablemax_cross_entropy(logits, labels, ignore_index=-100, valid_mask=None):
 
     # Mask invalid labels
     if valid_mask is None:
-        valid_mask = labels != ignore_index
+        valid_mask = labels != IGNORE_LABEL_ID
     transformed_labels = torch.where(valid_mask, labels, 0)
 
     # Gather log probabilities for target classes
@@ -96,7 +100,7 @@ def stablemax_cross_entropy(logits, labels, ignore_index=-100, valid_mask=None):
     return -torch.where(valid_mask, prediction_logprobs, 0.0)
 
 
-def prediction_loss(y_hat, y_true):
+def prediction_loss(y_hat: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
     """
     Stable-max cross-entropy loss for prediction accuracy with per-sample normalization
 
@@ -124,7 +128,6 @@ def prediction_loss(y_hat, y_true):
     per_position_losses = stablemax_cross_entropy(
         y_hat.view(B * L, V),
         y_true.view(B * L).long(),
-        ignore_index=IGNORE_LABEL_ID,
         valid_mask=mask.view(B * L)
     ).view(B, L)
 
@@ -150,7 +153,7 @@ def prediction_loss(y_hat, y_true):
 #     return F.cross_entropy(y_hat.view(B * L, V), y_true.view(B * L).long())
 
 
-def halting_loss(q_hat, y_hat, y_true):
+def halting_loss(q_hat: torch.Tensor, y_hat: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
     """
     Binary cross-entropy for halting prediction (ACT mechanism)
 
@@ -167,22 +170,30 @@ def halting_loss(q_hat, y_hat, y_true):
 
     Implementation:
         - Computes argmax prediction from logits
-        - Checks if all tokens in sequence match ground truth
+        - Masks padding tokens (IGNORE_LABEL_ID) to only check valid positions
+        - Checks if count of correct predictions equals count of valid tokens
         - Uses binary cross-entropy with logits and reduction="sum"
-        - Matches reference implementation line 88
+        - Matches reference implementation lines 70-71, 88
     """
     # Get predicted tokens via argmax
     pred = y_hat.argmax(dim=-1)  # [B, L]
 
-    # Check if prediction matches truth for all positions in each sample
-    # Target is 1.0 if all tokens correct, 0.0 otherwise
-    target = (pred == y_true).all(dim=-1).float()  # [B]
+    # Compute mask for valid (non-padding) positions
+    mask = (y_true != IGNORE_LABEL_ID)  # [B, L]
+    loss_counts = mask.sum(-1)  # [B] - count of valid tokens per sample
+
+    # Check correctness only on valid positions
+    is_correct = mask & (pred == y_true)  # [B, L]
+
+    # Sequence is correct if ALL valid positions are correct
+    # i.e., sum of correct predictions == count of valid tokens
+    seq_is_correct = (is_correct.sum(-1) == loss_counts).float()  # [B]
 
     # Binary cross-entropy between halting logit and correctness (sum reduction)
-    return F.binary_cross_entropy_with_logits(q_hat.squeeze(-1), target, reduction="sum")
+    return F.binary_cross_entropy_with_logits(q_hat.squeeze(-1), seq_is_correct, reduction="sum")
 
 
-def compute_loss(y_hat, y_true, q_hat):
+def compute_loss(y_hat: torch.Tensor, y_true: torch.Tensor, q_hat: torch.Tensor) -> torch.Tensor:
     """
     Combined loss function (Algorithm 3 from paper)
 
@@ -205,5 +216,5 @@ def compute_loss(y_hat, y_true, q_hat):
     ploss = prediction_loss(y_hat, y_true)
     hloss = halting_loss(q_hat, y_hat, y_true)
     loss = ploss + 0.5 * hloss
-    print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f} (weighted: {0.5*hloss:.4f}), Total loss: {loss.item():.4f}')
+    print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f}, Total loss: {loss.item():.4f}')
     return loss

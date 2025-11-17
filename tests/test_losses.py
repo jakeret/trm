@@ -247,7 +247,7 @@ def test_stablemax_cross_entropy_ignore_index():
     labels[0] = -100
     labels[5] = -100
 
-    losses = stablemax_cross_entropy(logits, labels, ignore_index=-100)
+    losses = stablemax_cross_entropy(logits, labels)
 
     # Losses for ignored indices should be zero
     assert losses[0] == 0.0, "Loss should be 0 for ignore_index"
