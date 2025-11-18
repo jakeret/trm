@@ -193,7 +193,7 @@ def halting_loss(q_hat: torch.Tensor, y_hat: torch.Tensor, y_true: torch.Tensor)
     return F.binary_cross_entropy_with_logits(q_hat.squeeze(-1), seq_is_correct, reduction="sum")
 
 
-def compute_loss(y_hat: torch.Tensor, y_true: torch.Tensor, q_hat: torch.Tensor) -> torch.Tensor:
+def compute_loss(y_hat: torch.Tensor, y_true: torch.Tensor, q_hat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Combined loss function (Algorithm 3 from paper)
 
@@ -205,16 +205,16 @@ def compute_loss(y_hat: torch.Tensor, y_true: torch.Tensor, q_hat: torch.Tensor)
         q_hat: [B, 1] halting logit from Q head
 
     Returns:
-        Scalar loss value (sum of weighted losses)
+        Tuple of (total_loss, prediction_loss, halting_loss) - all scalar tensors
 
     Implementation:
         - Computes prediction loss (stable-max cross-entropy with sum reduction)
         - Computes halting loss (binary cross-entropy with sum reduction)
         - Weights halting loss by 0.5 (matches reference line 102)
-        - Returns weighted sum
+        - Returns weighted sum and individual components
     """
     ploss = prediction_loss(y_hat, y_true)
     hloss = halting_loss(q_hat, y_hat, y_true)
     loss = ploss + 0.5 * hloss
     print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f}, Total loss: {loss.item():.4f}')
-    return loss
+    return loss, ploss, hloss

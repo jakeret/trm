@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
+import trackio as wandb
 
 from puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig
 from model import TRM
@@ -296,6 +297,8 @@ def train_one_batch(
 
     # Initialize states
     batch_loss = 0.0
+    batch_pred_loss = 0.0
+    batch_halt_loss = 0.0
     y, z = None, None  # Start with fresh initialization
 
     # Clear gradients before accumulation
@@ -305,8 +308,8 @@ def train_one_batch(
         # Forward pass: embed input, update states, get predictions
         (y, z), y_hat, q_hat = model(x_input, y, z)
 
-        # Compute loss (returns sum over batch with per-sample normalization)
-        loss = compute_loss(y_hat, y_true, q_hat)
+        # Compute loss (returns tuple of total_loss, pred_loss, halt_loss)
+        loss, pred_loss, halt_loss = compute_loss(y_hat, y_true, q_hat)
 
         # Scale and accumulate gradients
         # Divide by batch_size AND max_supervision_steps to average gradients
@@ -320,8 +323,10 @@ def train_one_batch(
         # y = y.detach()
         # z = z.detach()
 
-        # Accumulate loss for logging
+        # Accumulate losses for logging
         batch_loss += loss.item()
+        batch_pred_loss += pred_loss.item()
+        batch_halt_loss += halt_loss.item()
 
     # Note: No early stopping in simplified version
     # Reference uses per-sample halted flags and breaks when all samples halted
@@ -335,6 +340,27 @@ def train_one_batch(
 
     # Update EMA (once per batch)
     ema.update(model)
+
+    # Compute final metrics for logging
+    # y_hat and q_hat are the final predictions from last supervision step
+    with torch.no_grad():
+        # Puzzle accuracy: fraction of correct token predictions
+        pred_tokens = y_hat.argmax(dim=-1)  # [B, L]
+        accuracy = (pred_tokens == y_true).float().mean()
+
+        # Halting statistics
+        halting_mean = q_hat.mean()
+        halting_std = q_hat.std()
+
+    # Log to trackio (batch-level metrics)
+    wandb.log({
+        'train/batch_loss': batch_loss,
+        'train/prediction_loss': batch_pred_loss,
+        'train/halting_loss': batch_halt_loss,
+        'train/puzzle_accuracy': accuracy.item(),
+        'train/halting_mean': halting_mean.item(),
+        'train/halting_std': halting_std.item(),
+    })
 
     return batch_loss
 
@@ -370,10 +396,38 @@ def train(
     """
     # Hardcoded hyperparameters from Page 11
     max_supervision_steps = 16
+    learning_rate = 1e-4
+    weight_decay = 1.0
+    warmup_iterations = 2000
+    ema_decay = 0.999
 
     # Setup
     device = setup_device()
     model, optimizer, scheduler, ema = create_training_components(device)
+
+    # Get total model parameters for config
+    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    # Trackio configuration
+    trackio_config = {
+        # Optimization hyperparameters
+        "learning_rate": learning_rate,
+        "weight_decay": weight_decay,
+        "beta1": 0.9,
+        "beta2": 0.95,
+        "warmup_iterations": warmup_iterations,
+        # Training hyperparameters
+        "max_epochs": max_epochs,
+        "batch_size": batch_size,
+        "max_supervision_steps": max_supervision_steps,
+        "ema_decay": ema_decay,
+        # Architecture parameters
+        "hidden_size": 512,
+        "num_layers": 2,
+        "context_length": 81,
+        "vocab_size": 11,
+        "total_parameters": total_params,
+    }
 
     # Load training data
     print("Loading training data...")
@@ -398,8 +452,12 @@ def train(
     # Calculate estimated batches per epoch for progress tracking
     est_batches_per_epoch = train_metadata.total_groups // batch_size
 
-    # Training loop
+    # Training loop with trackio
     print(f"\nStarting training for {max_epochs} epochs...")
+
+    # Initialize trackio
+    wandb.init(project="trm-sudoku", config=trackio_config)
+
     global_step = 0
 
     for epoch in range(max_epochs):
@@ -419,6 +477,13 @@ def train(
             epoch_loss += batch_loss
             num_batches += 1
             global_step += 1
+
+            # Log step-level metrics to trackio
+            wandb.log({
+                'train/learning_rate': scheduler.get_last_lr()[0],
+                'train/global_step': global_step,
+                'train/epoch': epoch,
+            })
 
             # Update progress bar
             pbar.set_postfix({
@@ -447,6 +512,9 @@ def train(
     save_checkpoint(checkpoint_dir, max_epochs, global_step, model, optimizer, scheduler, ema, 0.0)
     save_ema_checkpoint(checkpoint_dir, max_epochs, global_step, model, ema, 0.0)
     print(f"Final checkpoints saved to {checkpoint_dir}")
+
+    # Finish trackio run
+    wandb.finish()
 
 
 if __name__ == "__main__":
