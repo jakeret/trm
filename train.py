@@ -102,10 +102,10 @@ class EMA:
             if param.requires_grad:
                 assert name in self.shadow
                 new_average = (
-                    self.decay * self.shadow[name] +
+                    self.decay * self.shadow[name].data +
                     (1.0 - self.decay) * param.data
                 )
-                self.shadow[name] = new_average
+                self.shadow[name].data = new_average
 
     def apply_shadow(self, model: nn.Module):
         """Replace model parameters with shadow parameters.
@@ -267,9 +267,8 @@ def train_one_batch(
     batch: dict,
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LambdaLR,
-    ema: EMA,
     device: torch.device,
-    batch_size: int,
+    global_batch_size: int,
     max_supervision_steps: int
 ) -> float:
     """Train on a single batch with deep supervision.
@@ -283,9 +282,8 @@ def train_one_batch(
         batch: Dictionary with 'inputs' and 'labels' keys
         optimizer: AdamW optimizer
         scheduler: Learning rate scheduler
-        ema: Exponential moving average tracker
         device: Device for computation
-        batch_size: Batch size for loss scaling
+        global_batch_size: Batch size for loss scaling
         max_supervision_steps: Maximum supervision steps (16)
 
     Returns:
@@ -314,7 +312,7 @@ def train_one_batch(
         # Scale and accumulate gradients
         # Divide by batch_size AND max_supervision_steps to average gradients
         # across both batch samples and supervision steps
-        (loss / (batch_size * max_supervision_steps)).backward()
+        (loss / global_batch_size).backward()
 
         # # Detach states to prevent gradient computation through all previous steps
         # # This is CRITICAL for numerical stability during deep supervision
@@ -337,9 +335,6 @@ def train_one_batch(
 
     # Update learning rate schedule (once per batch)
     scheduler.step()
-
-    # Update EMA (once per batch)
-    ema.update(model)
 
     # Compute final metrics for logging
     # y_hat and q_hat are the final predictions from last supervision step
@@ -466,12 +461,14 @@ def train(
         num_batches = 0
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{max_epochs}")
-        for __, batch, __ in pbar:
+        for __, batch, global_batch_size in pbar:
             # Train on single batch with deep supervision
             batch_loss = train_one_batch(
-                model, batch, optimizer, scheduler, ema,
-                device, batch_size, max_supervision_steps
+                model, batch, optimizer, scheduler, device, global_batch_size, max_supervision_steps
             )
+
+            # Update EMA (once per batch)
+            ema.update(model)
 
             # Track statistics
             epoch_loss += batch_loss
@@ -489,7 +486,7 @@ def train(
             pbar.set_postfix({
                 'batch': f'{num_batches}/{est_batches_per_epoch}',
                 'loss': f'{batch_loss:.4f}',
-                'lr': f'{scheduler.get_last_lr()[0]:.6f}'
+                'lr': f'{scheduler.get_last_lr()[0]}'
             })
 
         # Epoch statistics

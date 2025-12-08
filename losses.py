@@ -216,5 +216,5 @@ def compute_loss(y_hat: torch.Tensor, y_true: torch.Tensor, q_hat: torch.Tensor)
     ploss = prediction_loss(y_hat, y_true)
     hloss = halting_loss(q_hat, y_hat, y_true)
     loss = ploss + 0.5 * hloss
-    print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f}, Total loss: {loss.item():.4f}')
+    # print(f'Prediction loss: {ploss:.4f}, Halting loss: {hloss:.4f}, Total loss: {loss.item():.4f}')
     return loss, ploss, hloss
