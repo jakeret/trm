@@ -1,5 +1,6 @@
 """Training script for TRM (Transformer Reasoning Model)."""
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -306,20 +307,35 @@ def train_one_batch(
         # Forward pass: embed input, update states, get predictions
         (y, z), y_hat, q_hat = model(x_input, y, z)
 
+        # --- NaN diagnostics: model outputs ---
+        if not torch.isfinite(y_hat).all():
+            n_nan = (~torch.isfinite(y_hat)).sum().item()
+            raise RuntimeError(
+                f"Non-finite values in y_hat at supervision step {step}: "
+                f"{n_nan}/{y_hat.numel()} elements. "
+                f"min={y_hat.min().item()}, max={y_hat.max().item()}"
+            )
+        if not torch.isfinite(q_hat).all():
+            raise RuntimeError(
+                f"Non-finite values in q_hat at supervision step {step}: q_hat={q_hat}"
+            )
+
         # Compute loss (returns tuple of total_loss, pred_loss, halt_loss)
         loss, pred_loss, halt_loss = compute_loss(y_hat, y_true, q_hat)
+
+        # --- NaN diagnostics: loss components ---
+        if not torch.isfinite(loss):
+            raise RuntimeError(
+                f"Non-finite loss at supervision step {step}: "
+                f"total={loss.item()}, pred={pred_loss.item()}, halt={halt_loss.item()}. "
+                f"y_hat stats: min={y_hat.min().item():.4f}, max={y_hat.max().item():.4f}, "
+                f"mean={y_hat.mean().item():.4f}, std={y_hat.std().item():.4f}"
+            )
 
         # Scale and accumulate gradients
         # Divide by batch_size AND max_supervision_steps to average gradients
         # across both batch samples and supervision steps
         (loss / global_batch_size).backward()
-
-        # # Detach states to prevent gradient computation through all previous steps
-        # # This is CRITICAL for numerical stability during deep supervision
-        # # Without detachment, the computational graph grows with each step, leading to:
-        # # 1. Memory issues 2. Numerical instability 3. State explosion
-        # y = y.detach()
-        # z = z.detach()
 
         # Accumulate losses for logging
         batch_loss += loss.item()
@@ -347,23 +363,30 @@ def train_one_batch(
         halting_mean = q_hat.mean()
         halting_std = q_hat.std()
 
-    # Log to trackio (batch-level metrics)
-    wandb.log({
+    # Build metrics dict and filter non-finite values so trackio's JSON
+    # encoder doesn't crash on NaN/Inf (e.g. q_hat.std() with B=1).
+    raw_metrics = {
         'train/batch_loss': batch_loss,
         'train/prediction_loss': batch_pred_loss,
         'train/halting_loss': batch_halt_loss,
         'train/puzzle_accuracy': accuracy.item(),
         'train/halting_mean': halting_mean.item(),
         'train/halting_std': halting_std.item(),
-    })
+    }
+    bad = {k: v for k, v in raw_metrics.items() if not math.isfinite(v)}
+    if bad:
+        # Loud diagnostic, but don't crash logging.
+        print(f"[WARN] Dropping non-finite metrics from log: {bad}")
+    safe_metrics = {k: v for k, v in raw_metrics.items() if math.isfinite(v)}
+    wandb.log(safe_metrics)
 
     return batch_loss
 
 
 def train(
-        max_epochs=60000,
-        batch_size=32,  # Reduced from 768 (paper spec) for MPS memory constraints
-        data_path="./data/sudoku-extreme-1k-aug-1000"
+    max_epochs=60000,
+    batch_size=256,  # Reduced from 768 (paper spec) for MPS memory constraints
+    data_path="./data/sudoku-extreme-1k-aug-1000"
 ):
     """Main training function implementing Algorithm 3 from the paper.
 

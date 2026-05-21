@@ -593,12 +593,8 @@ class TRM(nn.Module):
         # Single 1D vector broadcast to all sequence positions
         # Initialized with truncated normal (std=1.0) following reference implementation
         # This reduces parameters from 82K to 1K while enforcing position invariance
-        y_init_tensor = torch.empty(self.hidden_size)
-        z_init_tensor = torch.empty(self.hidden_size)
-        trunc_normal_init_(y_init_tensor, std=1.0)
-        trunc_normal_init_(z_init_tensor, std=1.0)
-        self.register_buffer('y_init', y_init_tensor, persistent=True)
-        self.register_buffer('z_init', z_init_tensor, persistent=True)
+        self.y_init = nn.Buffer(trunc_normal_init_(torch.empty(self.hidden_size), std=1.0), persistent=True,)
+        self.z_init = nn.Buffer(trunc_normal_init_(torch.empty(self.hidden_size), std=1.0), persistent=True,)
 
     def latent_recursion(
             self,

@@ -168,9 +168,9 @@ The following are **explicitly excluded** from this implementation:
 ## Technology Stack
 
 - **Python**: 3.9-3.12 (3.12 recommended)
-- **PyTorch**: 2.2.2 (pinned - latest with macOS x86_64 Intel Mac support)
+- **PyTorch**: 2.8.0 (pinned - supports Apple Silicon via MPS)
 - **Package Manager**: `uv` (modern, fast alternative to pip from Astral)
-- **NumPy**: >=1.26.0, <2.0 (compatibility with PyTorch 2.2.2)
+- **NumPy**: >=1.26.0
 - **Dependencies**: tqdm, argdantic, huggingface-hub, pydantic
 - **Dev Dependencies**: pytest
 

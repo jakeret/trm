@@ -33,12 +33,30 @@ def s(x: torch.Tensor, epsilon: float = 1e-30) -> torch.Tensor:
     Reference:
         Prieto et al., 2025: "Grokking at the edge of numerical stability"
         Used in TRM paper (page 11) for improved training stability
+
+    Implementation note:
+        Using ``torch.where(cond, a(x), b(x))`` with both branches as
+        expressions of ``x`` is a known autograd footgun: PyTorch evaluates
+        the gradient of BOTH branches, and a divide-by-zero / overflow in
+        the unselected branch still produces NaN/Inf gradients that flow
+        through the chosen path. Here, the negative branch ``1/(1-x+eps)``
+        has gradient ``1/(1-x+eps)**2``, which is enormous when ``x`` is
+        non-negative and close to 1, producing NaN gradients on MPS even
+        though that branch is masked out in the forward.
+
+        We sanitise ``x`` per-branch BEFORE applying it to each formula so
+        each formula sees only inputs in its domain.
     """
-    return torch.where(
-        x < 0,
-        1 / (1 - x + epsilon),
-        x + 1
-    )
+    # Negative branch: 1/(1 - x + eps), valid for x < 0.
+    # Clamp the input feeding this branch to (-inf, 0] so the formula
+    # (and its gradient) never blow up regardless of the true value of x.
+    x_neg = torch.clamp(x, max=0.0)
+    neg_branch = 1.0 / (1.0 - x_neg + epsilon)
+
+    # Non-negative branch: x + 1, valid for x >= 0. Already linear, safe.
+    pos_branch = x + 1.0
+
+    return torch.where(x < 0, neg_branch, pos_branch)
 
 
 def log_stablemax(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
