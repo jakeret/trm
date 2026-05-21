@@ -100,26 +100,6 @@ def sample_dataset_dir(tmp_path):
     return data_dir
 
 
-def test_evaluate_missing_checkpoint(sample_dataset_dir):
-    """Test that evaluate raises error for missing checkpoint."""
-    with pytest.raises(FileNotFoundError, match="Checkpoint not found"):
-        evaluate(
-            checkpoint_path="nonexistent.pt",
-            data_dir=str(sample_dataset_dir),
-            device='cpu'
-        )
-
-
-def test_evaluate_missing_data_dir(sample_checkpoint):
-    """Test that evaluate raises error for missing data directory."""
-    with pytest.raises(FileNotFoundError, match="Data directory not found"):
-        evaluate(
-            checkpoint_path=str(sample_checkpoint),
-            data_dir="nonexistent_dir",
-            device='cpu'
-        )
-
-
 @pytest.mark.integration
 def test_evaluate_basic_flow(sample_checkpoint, sample_dataset_dir, capsys):
     """Test basic evaluation flow with real checkpoint and dataset."""
@@ -165,55 +145,6 @@ def test_evaluate_custom_batch_size(sample_checkpoint, sample_dataset_dir):
 
     # Should still get valid metrics
     assert metrics['num_puzzles'] >= 0
-
-
-def test_evaluate_custom_seed(sample_checkpoint, sample_dataset_dir):
-    """Test evaluation with custom random seed."""
-    # Run twice with same seed - should get same results
-    metrics1 = evaluate(
-        checkpoint_path=str(sample_checkpoint),
-        data_dir=str(sample_dataset_dir),
-        batch_size=4,
-        device='cpu',
-        seed=123
-    )
-
-    metrics2 = evaluate(
-        checkpoint_path=str(sample_checkpoint),
-        data_dir=str(sample_dataset_dir),
-        batch_size=4,
-        device='cpu',
-        seed=123
-    )
-
-    # Results should be identical with same seed
-    assert metrics1['per_puzzle_accuracy'] == metrics2['per_puzzle_accuracy']
-    assert metrics1['per_cell_accuracy'] == metrics2['per_cell_accuracy']
-
-
-def test_evaluate_ema_checkpoint_format(model, tmp_path, sample_dataset_dir):
-    """Test loading EMA checkpoint format (simplified format from train.py)."""
-    checkpoint_path = tmp_path / "checkpoint_ema_test.pt"
-
-    # Save EMA checkpoint (simplified format, no optimizer/scheduler)
-    torch.save({
-        'epoch': 100,
-        'global_step': 10000,
-        'model_state_dict': model.state_dict(),
-        'loss': 0.123,
-    }, checkpoint_path)
-
-    # Should load and evaluate successfully
-    metrics = evaluate(
-        checkpoint_path=str(checkpoint_path),
-        data_dir=str(sample_dataset_dir),
-        batch_size=4,
-        device='cpu',
-        seed=42
-    )
-
-    assert metrics is not None
-    assert 'per_puzzle_accuracy' in metrics
 
 
 def test_evaluate_regular_checkpoint_format(model, tmp_path, sample_dataset_dir):

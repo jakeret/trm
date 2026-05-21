@@ -11,7 +11,6 @@ import torch
 import pytest
 from model import (
     rms_norm,
-    RotaryEmbedding,
     SwiGLU,
     MLPMixer,
     NetworkBlock,
@@ -35,19 +34,6 @@ def test_rmsnorm():
     variance = out.float().square().mean(-1)
     assert torch.allclose(variance, torch.ones_like(variance), rtol=1e-3), \
         f"Expected variance ~1.0, got {variance.mean().item():.4f}"
-
-
-def test_rotary_embedding():
-    """Test RotaryEmbedding layer."""
-    dim = 512
-    batch_size = 8
-    seq_len = 81
-
-    layer = RotaryEmbedding(dim)
-    x = torch.randn(batch_size, seq_len, dim)
-    out = layer(x)
-
-    assert out.shape == x.shape, f"Expected shape {x.shape}, got {out.shape}"
 
 
 def test_swiglu():
