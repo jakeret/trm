@@ -54,11 +54,15 @@ def test_compute_loss():
     y_true = torch.randint(0, V, (B, L))  # Target tokens
     q_hat = torch.randn(B, 1)  # Halting logit
 
-    loss = compute_loss(y_hat, y_true, q_hat)
+    loss, ploss, hloss = compute_loss(y_hat, y_true, q_hat)
 
     # Check that loss is a scalar
     assert loss.ndim == 0, f"Loss should be scalar, got shape {loss.shape}"
     assert loss.item() > 0, "Loss should be positive"
+
+    # Components should also be scalars
+    assert ploss.ndim == 0, f"Prediction-loss component should be scalar, got shape {ploss.shape}"
+    assert hloss.ndim == 0, f"Halting-loss component should be scalar, got shape {hloss.shape}"
 
     # Verify it's sum of both losses with 0.5 weight on halting loss
     pred_loss = prediction_loss(y_hat, y_true)
@@ -66,6 +70,8 @@ def test_compute_loss():
     expected = pred_loss + 0.5 * halt_loss
 
     assert torch.allclose(loss, expected), "Combined loss should equal pred_loss + 0.5 * halt_loss"
+    assert torch.allclose(ploss, pred_loss), "Returned prediction-loss component should match prediction_loss()"
+    assert torch.allclose(hloss, halt_loss), "Returned halting-loss component should match halting_loss()"
 
 
 def test_gradient_flow():
@@ -76,7 +82,7 @@ def test_gradient_flow():
     y_true = torch.randint(0, V, (B, L))
     q_hat = torch.randn(B, 1, requires_grad=True)
 
-    loss = compute_loss(y_hat, y_true, q_hat)
+    loss, _ploss, _hloss = compute_loss(y_hat, y_true, q_hat)
     loss.backward()
 
     # Check that gradients exist
@@ -96,7 +102,7 @@ def test_perfect_prediction():
     y_hat[:, :, 0] = 100.0  # High logit for correct class
     q_hat = torch.randn(B, 1)
 
-    loss = compute_loss(y_hat, y_true, q_hat)
+    loss, _ploss, _hloss = compute_loss(y_hat, y_true, q_hat)
 
     # Loss should be very small for perfect prediction
     assert loss.item() >= 0, "Loss should be non-negative"
@@ -110,7 +116,7 @@ def test_random_prediction():
     y_true = torch.randint(0, V, (B, L))
     q_hat = torch.randn(B, 1)
 
-    loss = compute_loss(y_hat, y_true, q_hat)
+    loss, _ploss, _hloss = compute_loss(y_hat, y_true, q_hat)
 
     # Loss should be positive for random prediction
     assert loss.item() > 0, "Loss should be positive"
@@ -127,12 +133,14 @@ def test_tensor_shapes():
     # All functions should work with these shapes
     pred_loss = prediction_loss(y_hat, y_true)
     halt_loss = halting_loss(q_hat, y_hat, y_true)
-    total_loss = compute_loss(y_hat, y_true, q_hat)
+    total_loss, total_ploss, total_hloss = compute_loss(y_hat, y_true, q_hat)
 
     # All losses should be scalars
     assert pred_loss.ndim == 0
     assert halt_loss.ndim == 0
     assert total_loss.ndim == 0
+    assert total_ploss.ndim == 0
+    assert total_hloss.ndim == 0
 
 
 def test_halting_correctness_target():

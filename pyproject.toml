@@ -12,6 +12,7 @@ dependencies = [
     "huggingface-hub>=1.0.1",
     "trackio>=0.25.0",
     "requests>=2.32.5",
+    "matplotlib>=3.8.0",
 ]
 
 [project.optional-dependencies]

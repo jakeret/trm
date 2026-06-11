@@ -13,7 +13,7 @@ import trackio as wandb
 
 from puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig
 from model import TRM
-from losses import compute_loss
+from losses import compute_loss, IGNORE_LABEL_ID
 
 
 @dataclass
@@ -150,11 +150,17 @@ def setup_device() -> torch.device:
     return device
 
 
-def create_training_components(device: torch.device):
+def create_training_components(device: torch.device, model=None):
     """Initialize model, optimizer, scheduler, and EMA.
 
     Args:
-        device: Device to place model on
+        device: Device to place model on.
+        model: Optional caller-supplied model. May be either:
+            - an already-constructed `nn.Module` (will be moved to `device`), or
+            - a zero-argument callable (model factory) returning an `nn.Module`,
+              which will be invoked then moved to `device`.
+            If `None`, a default `TRM()` (Sudoku configuration) is constructed
+            to preserve the existing call site's behavior exactly.
 
     Returns:
         tuple: (model, optimizer, scheduler, ema)
@@ -162,9 +168,17 @@ def create_training_components(device: torch.device):
     # Hardcoded hyperparameters from Page 11
     warmup_iterations = 2000
 
-    # Initialize model
-    print("Initializing TRM model...")
-    model = TRM().to(device)
+    # Resolve the model: caller-supplied module, caller-supplied factory,
+    # or default Sudoku TRM(). Behavior with no `model` arg is unchanged.
+    if model is None:
+        print("Initializing TRM model...")
+        model = TRM()
+    elif callable(model) and not isinstance(model, nn.Module):
+        print("Initializing caller-supplied model from factory...")
+        model = model()
+    else:
+        print("Using caller-supplied model...")
+    model = model.to(device)
 
     # Count parameters
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -352,14 +366,48 @@ def train_one_batch(
     # Update learning rate schedule (once per batch)
     scheduler.step()
 
-    # Compute final metrics for logging
-    # y_hat and q_hat are the final predictions from last supervision step
+    # Compute final metrics for logging.
+    # y_hat and q_hat are the predictions from the LAST supervision step
+    # of the loop above (currently always step max_supervision_steps, since
+    # there's no early stopping — see comment at line 359). Both accuracy
+    # metrics are therefore "what the model produces after the full deep
+    # supervision loop", NOT "what a single forward pass produces". eval.py
+    # / eval_maze.py do a single forward pass, so their numbers can differ
+    # substantially from these even on the same data.
+    #
+    # Two metrics are emitted to keep the distinction unambiguous:
+    #   * per_cell_accuracy_last_step  — fraction of individual tokens correct
+    #     (this is what the previous misleadingly-named "puzzle_accuracy"
+    #     metric actually measured)
+    #   * per_puzzle_accuracy_last_step — fraction of puzzles where ALL
+    #     valid tokens are correct (the strict task-success metric, matching
+    #     eval.py's per_puzzle_accuracy and eval_maze.py's per_maze_accuracy)
+    #
+    # Both mask out IGNORE_LABEL_ID positions (padding), mirroring eval.py.
     with torch.no_grad():
-        # Puzzle accuracy: fraction of correct token predictions
         pred_tokens = y_hat.argmax(dim=-1)  # [B, L]
-        accuracy = (pred_tokens == y_true).float().mean()
 
-        # Halting statistics
+        # Valid (non-padding) positions; on Sudoku/Maze where every puzzle is
+        # the same length this is all True, but mask anyway for correctness
+        # in case future datasets use variable-length puzzles.
+        valid_mask = (y_true != IGNORE_LABEL_ID)  # [B, L]
+
+        # Per-cell accuracy: cells correct over total valid cells in the batch.
+        # Uses sum/sum rather than .float().mean() so padding cells don't
+        # dilute the average for variable-length puzzles.
+        cell_correct = (pred_tokens == y_true) & valid_mask  # [B, L]
+        total_valid = valid_mask.sum().clamp_min(1)
+        per_cell_accuracy = cell_correct.sum().float() / total_valid.float()
+
+        # Per-puzzle accuracy: fraction of puzzles where ALL valid cells are
+        # correct. A puzzle "passes" iff every valid cell matches the label.
+        # Compare per-puzzle counts of (correct AND valid) against (valid).
+        valid_per_puzzle = valid_mask.sum(dim=-1)  # [B]
+        correct_per_puzzle = cell_correct.sum(dim=-1)  # [B]
+        puzzle_correct = (correct_per_puzzle == valid_per_puzzle)  # [B]
+        per_puzzle_accuracy = puzzle_correct.float().mean()
+
+        # Halting statistics (unchanged).
         halting_mean = q_hat.mean()
         halting_std = q_hat.std()
 
@@ -369,7 +417,8 @@ def train_one_batch(
         'train/batch_loss': batch_loss,
         'train/prediction_loss': batch_pred_loss,
         'train/halting_loss': batch_halt_loss,
-        'train/puzzle_accuracy': accuracy.item(),
+        'train/per_cell_accuracy_last_step': per_cell_accuracy.item(),
+        'train/per_puzzle_accuracy_last_step': per_puzzle_accuracy.item(),
         'train/halting_mean': halting_mean.item(),
         'train/halting_std': halting_std.item(),
     }
@@ -421,7 +470,10 @@ def train(
 
     # Setup
     device = setup_device()
-    model, optimizer, scheduler, ema = create_training_components(device)
+    # Pass an explicit Sudoku-configured TRM so the model construction is
+    # visible at the call site (Task 01 refactor: `create_training_components`
+    # now accepts a caller-supplied model or factory).
+    model, optimizer, scheduler, ema = create_training_components(device, model=TRM())
 
     # Get total model parameters for config
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

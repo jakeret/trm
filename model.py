@@ -206,6 +206,215 @@ class SwiGLU(nn.Module):
         return self.down_proj(F.silu(gate) * up)
 
 
+def rotate_half(x: torch.Tensor) -> torch.Tensor:
+    """Rotate half the hidden dims of the input.
+
+    Splits the last dimension into halves [x1, x2] and returns [-x2, x1].
+    Used by RoPE to apply rotation via the identity:
+        Rx = x * cos + rotate_half(x) * sin
+
+    Args:
+        x: Input tensor with even-sized last dimension
+
+    Returns:
+        Tensor of same shape with halves rotated and second half negated
+
+    Reference:
+        TinyRecursiveModels/models/layers.py lines 24-28
+    """
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply rotary position embeddings to query and key tensors.
+
+    Args:
+        q: Query tensor [B, S, H, D]
+        k: Key tensor [B, S, H, D]
+        cos: Cosine cache [S, D]
+        sin: Sine cache [S, D]
+
+    Returns:
+        Tuple of (q_embed, k_embed), each [B, S, H, D]
+
+    Reference:
+        TinyRecursiveModels/models/layers.py lines 31-41
+    """
+    orig_dtype = q.dtype
+    q = q.to(cos.dtype)
+    k = k.to(cos.dtype)
+
+    # cos/sin: [S, D] -> [S, 1, D] broadcasts over the heads dim
+    q_embed = (q * cos.unsqueeze(-2)) + (rotate_half(q) * sin.unsqueeze(-2))
+    k_embed = (k * cos.unsqueeze(-2)) + (rotate_half(k) * sin.unsqueeze(-2))
+
+    return q_embed.to(orig_dtype), k_embed.to(orig_dtype)
+
+
+class RotaryEmbedding(nn.Module):
+    """
+    Rotary Position Embedding (RoPE).
+
+    Precomputes cos and sin caches from the standard inverse-frequency
+    formula and exposes them via a no-argument `forward()` call. The
+    caches are registered as non-persistent buffers (recomputed on
+    construction; not stored in checkpoints).
+
+    Inverse-frequency formula (Su et al., 2021):
+        inv_freq[i] = 1 / base ** (2i / dim)
+    Position frequencies:
+        freqs = outer(arange(max_position_embeddings), inv_freq)  # [S, D/2]
+    Doubled along the last dim to match the rotate_half scheme:
+        emb = cat([freqs, freqs], dim=-1)                          # [S, D]
+        cos, sin = emb.cos(), emb.sin()
+
+    Args:
+        dim: Per-head feature dimension (head_dim).
+        max_position_embeddings: Maximum sequence length to precompute for.
+        base: RoPE base (theta). Standard value 10000.0.
+
+    Reference:
+        TinyRecursiveModels/models/layers.py lines 81-96
+    """
+
+    def __init__(self, dim: int, max_position_embeddings: int, base: float):
+        super().__init__()
+
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
+        )
+        t = torch.arange(max_position_embeddings, dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)
+
+        # Doubled along last dim to match the rotate_half permutation used in
+        # apply_rotary_pos_emb. This is the standard LLaMA-style layout.
+        emb = torch.cat((freqs, freqs), dim=-1)
+        self.cos_cached = nn.Buffer(emb.cos(), persistent=False)
+        self.sin_cached = nn.Buffer(emb.sin(), persistent=False)
+
+    def forward(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the precomputed (cos, sin) caches.
+
+        Returns:
+            Tuple of (cos, sin), each [max_position_embeddings, dim]
+        """
+        return self.cos_cached, self.sin_cached
+
+
+class Attention(nn.Module):
+    """
+    Multi-head self-attention for the TRM-Attention variant (Maze, ARC).
+
+    Implements bidirectional (non-causal) multi-head self-attention with
+    rotary position embeddings (RoPE) applied to Q and K. Channel and
+    head dimensions are hardcoded per paper Section 2.1 and Page 11:
+
+    - hidden_size = 512
+    - num_heads = 8
+    - head_dim = 64 (= hidden_size / num_heads)
+    - num_key_value_heads = num_heads (standard MHA, not GQA)
+    - causal = False
+    - No bias on any projection (paper Section 2.1)
+    - No dropout
+    - rope_theta = 10000.0
+    - Fused QKV projection via a single CastedLinear
+    - RoPE applied to Q and K (not V)
+    - Attention via torch.nn.functional.scaled_dot_product_attention
+
+    The module owns its own RotaryEmbedding instance sized to the
+    `seq_len` passed at construction, and exposes the same
+    shape-preserving [B, L, D] -> [B, L, D] forward interface as the
+    existing MLPMixer so NetworkBlock can swap between them.
+
+    Tensor rearrangement [B, S, H, D] <-> [B, H, S, D] uses plain
+    `.transpose(1, 2)` rather than introducing an einops dependency.
+
+    Reference:
+        TinyRecursiveModels/models/layers.py lines 99-135
+    """
+
+    def __init__(self, seq_len: int):
+        """
+        Args:
+            seq_len: Sequence length. Determines the size of the RoPE
+                cos/sin caches. For Maze this is 1 + 900 = 901.
+        """
+        super().__init__()
+
+        # Hardcoded per paper Section 2.1 and Page 11
+        self.hidden_size = 512
+        self.num_heads = 8
+        self.head_dim = self.hidden_size // self.num_heads  # 64
+        self.num_key_value_heads = self.num_heads  # standard MHA
+        self.causal = False
+        self.seq_len = seq_len
+        self.output_size = self.head_dim * self.num_heads  # 512
+
+        # Fused QKV projection. With MHA (kv_heads == heads) this is a
+        # single [hidden_size, 3 * hidden_size] linear; the general formula
+        # supports GQA without changing the shape here.
+        qkv_out = (self.num_heads + 2 * self.num_key_value_heads) * self.head_dim
+        self.qkv_proj = CastedLinear(self.hidden_size, qkv_out, bias=False)
+        self.o_proj = CastedLinear(self.output_size, self.hidden_size, bias=False)
+
+        # RoPE instance owned by this module so NetworkBlock can call us
+        # with a plain hidden_states tensor (same contract as MLPMixer).
+        self.rotary_emb = RotaryEmbedding(
+            dim=self.head_dim,
+            max_position_embeddings=self.seq_len,
+            base=10000.0,
+        )
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Apply multi-head self-attention with RoPE.
+
+        Args:
+            hidden_states: [B, L, hidden_size] input tensor
+
+        Returns:
+            [B, L, hidden_size] output tensor (same shape as input)
+        """
+        batch_size, seq_len, _ = hidden_states.shape
+
+        # Fused QKV projection then split.
+        qkv = self.qkv_proj(hidden_states)
+        qkv = qkv.view(
+            batch_size,
+            seq_len,
+            self.num_heads + 2 * self.num_key_value_heads,
+            self.head_dim,
+        )
+        query = qkv[:, :, : self.num_heads]                           # [B, S, H, D]
+        key = qkv[:, :, self.num_heads : self.num_heads + self.num_key_value_heads]
+        value = qkv[:, :, self.num_heads + self.num_key_value_heads :]
+
+        # Apply RoPE to Q and K (not V).
+        cos, sin = self.rotary_emb()
+        query, key = apply_rotary_pos_emb(query, key, cos, sin)
+
+        # [B, S, H, D] -> [B, H, S, D] for scaled_dot_product_attention.
+        query = query.transpose(1, 2)
+        key = key.transpose(1, 2)
+        value = value.transpose(1, 2)
+
+        attn_output = F.scaled_dot_product_attention(
+            query=query, key=key, value=value, is_causal=self.causal
+        )
+
+        # [B, H, S, D] -> [B, S, H, D] -> [B, S, output_size]
+        attn_output = attn_output.transpose(1, 2).contiguous()
+        attn_output = attn_output.view(batch_size, seq_len, self.output_size)
+
+        return self.o_proj(attn_output)
+
+
 class MLPMixer(nn.Module):
     """MLP-Mixer for token/sequence dimension mixing.
 
@@ -262,16 +471,37 @@ class NetworkBlock(nn.Module):
     No bias anywhere (Section 2.1).
     """
 
-    def __init__(self):
+    def __init__(self, seq_len: int = 82, block_type: str = "mlp"):
         """
-        Initialize 2-layer network block with hardcoded hyperparameters.
+        Initialize 2-layer network block.
+
+        Defaults reproduce the original Sudoku configuration exactly
+        (`seq_len=82`, `block_type="mlp"`), so callers using `NetworkBlock()`
+        with no arguments observe no behavioral change.
+
+        Args:
+            seq_len: Sequence length the token-mixing component operates on.
+                For Sudoku this is `1 + 81 = 82` (summary token + grid).
+                For Maze this will be `1 + 900 = 901`.
+            block_type: Which token-mixing component to instantiate.
+                - "mlp" (default): MLPMixer — current Sudoku behavior.
+                - "attention": self-attention variant. The actual `Attention`
+                  module is introduced in Task 02; selecting "attention" here
+                  currently raises NotImplementedError so that the wiring is
+                  exercised without committing to an implementation yet.
         """
         super().__init__()
+
+        if block_type not in ("mlp", "attention"):
+            raise ValueError(
+                f"block_type must be 'mlp' or 'attention', got {block_type!r}"
+            )
 
         # Hardcoded hyperparameters from Table 1, Page 11
         self.hidden_size = 512
         self.num_layers = 2
-        self.seq_len = 1 + 81  # 1 summary token + 81 Sudoku tokens
+        self.seq_len = seq_len
+        self.block_type = block_type
         self.norm_eps = 1e-5  # Epsilon for rms_norm (matching reference)
 
         # Create layers
@@ -283,12 +513,24 @@ class NetworkBlock(nn.Module):
         """
         Create a single layer with token and channel mixing.
 
-        Following MLP-Mixer architecture pattern:
-        - mixer: MLPMixer for token mixing (operates on sequence dimension L=82)
-        - mlp: SwiGLU for channel mixing (operates on hidden dimension H=512)
+        Token mixing depends on `self.block_type`:
+        - "mlp": MLPMixer over the sequence dimension (Sudoku default).
+        - "attention": self-attention (stub — implemented in Task 02).
+
+        Channel mixing is SwiGLU in both variants and is unchanged.
         """
+        if self.block_type == "mlp":
+            mixer = MLPMixer(seq_len=self.seq_len, expansion=4.0)
+        elif self.block_type == "attention":
+            # Self-attention variant for Maze/ARC. Owns its own RoPE buffers
+            # sized to seq_len; same shape-preserving [B,L,D]->[B,L,D] contract
+            # as MLPMixer, so NetworkBlock.forward is unchanged.
+            mixer = Attention(seq_len=self.seq_len)
+        else:  # pragma: no cover - guarded above
+            raise ValueError(f"Unknown block_type: {self.block_type!r}")
+
         return nn.ModuleDict({
-            'mixer': MLPMixer(seq_len=self.seq_len, expansion=4.0),
+            'mixer': mixer,
             'mlp': SwiGLU(hidden_size=self.hidden_size, expansion=4.0),
         })
 
@@ -365,21 +607,24 @@ class InputEmbedding(nn.Module):
         Embed input tokens and prepend summary token.
 
         Args:
-            x: Input tokens of shape [batch, 81] with values in [0, 10]
+            x: Input tokens of shape [batch, context_length] with values in [0, vocab_size-1]
+               (Sudoku: [batch, 81] with values in [0, 10]; Maze: [batch, 900] with values in [0, 5])
 
         Returns:
-            Embedded tensor of shape [batch, 82, 512]
-            where position 0 is summary token, positions 1-81 are Sudoku tokens
+            Embedded tensor of shape [batch, context_length + 1, 512]
+            where position 0 is summary token, positions 1..context_length are content tokens
+            (Sudoku: [batch, 82, 512]; Maze: [batch, 901, 512])
         """
         batch_size = x.shape[0]
 
-        # Embed tokens: [batch, 81] -> [batch, 81, 512]
+        # Embed tokens: [batch, context_length] -> [batch, context_length, 512]
         token_emb = self.token_embedding(x)
 
         # Expand summary token to batch size: [1, 1, 512] -> [batch, 1, 512]
         summary = self.summary_token.expand(batch_size, -1, -1)
 
-        # Prepend summary token: [batch, 1, 512] + [batch, 81, 512] -> [batch, 82, 512]
+        # Prepend summary token: [batch, 1, 512] + [batch, context_length, 512]
+        # -> [batch, context_length + 1, 512]
         embedding = torch.cat([summary, token_emb], dim=1)
 
         # Scale embeddings by sqrt(hidden_size) for numerical stability (HRM-style)
@@ -502,24 +747,44 @@ class TRM(nn.Module):
     def __init__(
             self,
             vocab_size=11,  # tokens 0-10 (PAD + 0-9)
-            context_length=81  # 9x9 Sudoku grid (excludes summary token)
+            context_length=81,  # 9x9 Sudoku grid (excludes summary token)
+            block_type: str = "mlp",
+            n: int = 6,
+            T: int = 3,
     ):
-        """Initialize TRM model with hardcoded hyperparameters."""
+        """Initialize TRM model.
+
+        Defaults reproduce the original Sudoku configuration exactly so that
+        existing callers using `TRM()` with no arguments observe no behavioral
+        change.
+
+        Args:
+            vocab_size: Token vocabulary size. Sudoku default `11` (PAD + 0-9).
+            context_length: Task tokens per sample, excluding the summary
+                token. Sudoku default `81` (9x9 grid).
+            block_type: Token-mixing variant passed through to `NetworkBlock`.
+                "mlp" (default) reproduces current Sudoku behavior; "attention"
+                will select the self-attention variant once Task 02 lands.
+            n: Latent recursions per deep cycle. Paper Page 11 default `6`.
+            T: Deep recursion cycles per forward pass. Paper Page 11 default `3`.
+        """
         super().__init__()
         self.context_length = context_length
         self.vocab_size = vocab_size
 
         # Hardcoded hyperparameters from Table 1, Page 11
         self.hidden_size = 512
-        self.n = 6  # latent recursions per cycle
-        self.T = 3  # deep recursion cycles
+        self.n = n  # latent recursions per cycle (paper default 6)
+        self.T = T  # deep recursion cycles (paper default 3)
+        self.block_type = block_type
 
         # Sequence length including summary token
-        self.seq_len = context_length + 1  # 82 = 1 summary + 81 Sudoku
+        # Sudoku: 82 = 1 summary + 81. Maze: 901 = 1 summary + 900.
+        self.seq_len = context_length + 1
 
         # Initialize embeddings, network, heads
         self.input_embedding = InputEmbedding(self.vocab_size, self.context_length)
-        self.network = NetworkBlock()
+        self.network = NetworkBlock(seq_len=self.seq_len, block_type=self.block_type)
         self.output_head = OutputHead(self.vocab_size)
         self.q_head = QHead()
 
@@ -546,25 +811,25 @@ class TRM(nn.Module):
         The single network distinguishes between tasks by the input it receives.
 
         Args:
-            x: Input embeddings [batch, 82, 512] (includes summary token)
-            y: Current answer state [batch, 82, 512]
-            z: Latent reasoning state [batch, 82, 512]
+            x: Input embeddings [batch, seq_len, 512] (includes summary token; seq_len = context_length + 1)
+            y: Current answer state [batch, seq_len, 512]
+            z: Latent reasoning state [batch, seq_len, 512]
 
         Returns:
-            Tuple of (updated_y, updated_z), both [batch, 82, 512]
+            Tuple of (updated_y, updated_z), both [batch, seq_len, 512]
         """
         # Latent reasoning: update z n=6 times with x present
         for _ in range(self.n):
             # Sum x, y, z element-wise (matching paper's ⊕ symbol)
-            z_input = x + y + z  # [batch, 82, 512]
+            z_input = x + y + z  # [batch, seq_len, 512]
             # Update z through network
-            z = self.network(z_input)  # [batch, 82, 512]
+            z = self.network(z_input)  # [batch, seq_len, 512]
 
         # Answer update: update y once with x absent
         # Sum y, z element-wise (no x)
-        y_input = y + z  # [batch, 82, 512]
+        y_input = y + z  # [batch, seq_len, 512]
         # Update y through network
-        y = self.network(y_input)  # [batch, 82, 512]
+        y = self.network(y_input)  # [batch, seq_len, 512]
 
         return y, z
 
@@ -581,18 +846,18 @@ class TRM(nn.Module):
         - T-1=2 times without gradients
         - 1 time with gradients
         - Detach states after final cycle
-        - Extract summary token and Sudoku states
+        - Extract summary token and content states
         - Get predictions from extracted states
 
         Args:
-            x: Input embeddings [batch, 82, 512] (includes summary token)
-            y: Initial answer state [batch, 82, 512]
-            z: Initial reasoning state [batch, 82, 512]
+            x: Input embeddings [batch, seq_len, 512] (includes summary token; seq_len = context_length + 1)
+            y: Initial answer state [batch, seq_len, 512]
+            z: Initial reasoning state [batch, seq_len, 512]
 
         Returns:
             Tuple of:
-            - (y_detached, z_detached): Detached states for next step [batch, 82, 512] each
-            - y_hat: Prediction logits [batch, 81, vocab_size] (Sudoku positions only)
+            - (y_detached, z_detached): Detached states for next step [batch, seq_len, 512] each
+            - y_hat: Prediction logits [batch, context_length, vocab_size] (content positions only)
             - q_hat: Halting logit [batch, 1] (from summary token)
         """
         # T-1=2 cycles without gradients
@@ -607,15 +872,15 @@ class TRM(nn.Module):
         y_detached = y.detach()
         z_detached = z.detach()
 
-        # Extract summary token and Sudoku states for predictions
+        # Extract summary token and content states for predictions
         # Position 0: summary token (for Q-head)
-        # Positions 1-81: Sudoku tokens (for output head)
-        summary = y[:, 0]        # [batch, 512]
-        sudoku_states = y[:, 1:]  # [batch, 81, 512]
+        # Positions 1..context_length: content tokens (for output head)
+        summary = y[:, 0]         # [batch, 512]
+        content_states = y[:, 1:]  # [batch, context_length, 512]
 
         # Get predictions from extracted states (before detachment for gradients)
-        y_hat = self.output_head(sudoku_states)  # [batch, 81, vocab_size]
-        q_hat = self.q_head(summary)             # [batch, 1]
+        y_hat = self.output_head(content_states)  # [batch, context_length, vocab_size]
+        q_hat = self.q_head(summary)              # [batch, 1]
 
         return (y_detached, z_detached), y_hat, q_hat
 
@@ -640,27 +905,29 @@ class TRM(nn.Module):
         - **Training mode** (y, z provided): Reuses states from previous supervision step
 
         Args:
-            x_input: Input token indices [batch, 81] with values in [0, 9]
-            y: Optional pre-initialized state [batch, 82, 512]. If None, uses learnable y_init
-            z: Optional pre-initialized state [batch, 82, 512]. If None, uses learnable z_init
+            x_input: Input token indices [batch, context_length] with values in [0, vocab_size-1]
+                (Sudoku: [batch, 81] with values in [0, 10]; Maze: [batch, 900] with values in [0, 5])
+            y: Optional pre-initialized state [batch, seq_len, 512] where seq_len = context_length + 1.
+                If None, uses learnable y_init.
+            z: Optional pre-initialized state [batch, seq_len, 512]. If None, uses learnable z_init.
 
         Returns:
             Tuple of:
-            - (y, z): Detached states for next supervision step [batch, 82, 512] each
-            - y_hat: Prediction logits [batch, 81, vocab_size] (Sudoku positions only)
+            - (y, z): Detached states for next supervision step [batch, seq_len, 512] each
+            - y_hat: Prediction logits [batch, context_length, vocab_size] (content positions only)
             - q_hat: Halting logit [batch, 1] (from summary token)
         """
         batch_size = x_input.size(0)
 
         # Embed input tokens (adds summary token at position 0)
-        x = self.input_embedding(x_input)  # [batch, 82, 512]
+        x = self.input_embedding(x_input)  # [batch, seq_len, 512]
 
         # Initialize states from position-agnostic parameters or reuse provided states
         if y is None:
-            # Broadcast [512] to [batch, 82, 512] - all positions get same init vector
+            # Broadcast [512] to [batch, seq_len, 512] - all positions get same init vector
             y = self.y_init.view(1, 1, -1).expand(batch_size, self.seq_len, -1)
         if z is None:
-            # Broadcast [512] to [batch, 82, 512] - all positions get same init vector
+            # Broadcast [512] to [batch, seq_len, 512] - all positions get same init vector
             z = self.z_init.view(1, 1, -1).expand(batch_size, self.seq_len, -1)
 
         # Perform deep recursion
